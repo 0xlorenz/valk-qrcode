@@ -1,0 +1,270 @@
+use valk.compress
+
+value PNG_SIGNATURE ("\x89PNG\r\n\x1a\n")
+
+/// Options for rendering a QR code as an SVG document.
++ class SvgOptions {
+    /// Pixel size of a single module in the SVG `width` and `height` attributes.
+    + module_size: uint (8)
+    /// Border width in modules around the QR code (ISO standard recommends 4).
+    + quiet_zone: uint (4)
+    /// Fill color for dark modules.
+    + dark: String ("#000000")
+    /// Fill color for the background; set to `""` for a transparent background.
+    + light: String ("#ffffff")
+}
+
+/// Options for rendering a QR code to a UTF-8 terminal using half-block characters.
++ class TerminalOptions {
+    /// Border width in modules around the QR code.
+    + quiet_zone: uint (2)
+    /// Swap foreground and background blocks (set `true` for dark-background terminals
+    /// so the quiet zone appears bright and phone cameras scan it cleanly).
+    + invert: bool (false)
+}
+
+extend QrCode {
+    /// Renders the QR code as a compact, crisp SVG string.
+    + fn to_svg(options: SvgOptions (SvgOptions{})) String {
+        let scale = options.module_size == 0 ? 1 : options.module_size
+        let qz = options.quiet_zone
+        let total = this.size + qz * 2
+        let px = total * scale
+
+        let out = ByteBuffer.new(this.size * this.size * 4 + 256)
+        out.write("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ")
+        out.write(total.to(String))
+        out.write_byte(' ')
+        out.write(total.to(String))
+        out.write("\" width=\"")
+        out.write(px.to(String))
+        out.write("\" height=\"")
+        out.write(px.to(String))
+        out.write("\" shape-rendering=\"crispEdges\">")
+
+        if options.light.length > 0 {
+            out.write("<rect width=\"100%\" height=\"100%\" fill=\"")
+            write_xml_escaped(out, options.light)
+            out.write("\"/>")
+        }
+
+        out.write("<path fill=\"")
+        write_xml_escaped(out, options.dark)
+        out.write("\" d=\"")
+
+        let y: uint = 0
+        while y < this.size {
+            let x: uint = 0
+            while x < this.size {
+                if this.at(x, y) {
+                    let start = x
+                    while x < this.size && this.at(x, y) : x++
+                    let run = x - start
+                    out.write_byte('M')
+                    out.write((start + qz).to(String))
+                    out.write_byte(' ')
+                    out.write((y + qz).to(String))
+                    out.write_byte('h')
+                    out.write(run.to(String))
+                    out.write("v1h-")
+                    out.write(run.to(String))
+                    out.write_byte('z')
+                } else {
+                    x++
+                }
+            }
+            y++
+        }
+
+        out.write("\"/></svg>")
+        return out.into_string()
+    }
+
+    /// Renders the QR code using UTF-8 half-block characters (`▀`, `▄`, `█`, ` `), packing
+    /// two module rows into each terminal line so the symbol appears square.
+    + fn to_terminal(options: TerminalOptions (TerminalOptions{})) String {
+        let qz = options.quiet_zone
+        let total = this.size + qz * 2
+        let inv = options.invert
+        let out = ByteBuffer.new(total * (total / 2 + 2) * 3)
+
+        let y: uint = 0
+        while y < total {
+            let x: uint = 0
+            while x < total {
+                let top = this.module_with_qz(x, y, qz)
+                let bot = y + 1 < total ? this.module_with_qz(x, y + 1, qz) : false
+                if inv {
+                    top = !top
+                    bot = !bot
+                }
+                if top && bot {
+                    out.write("\xe2\x96\x88") // █
+                } else if top {
+                    out.write("\xe2\x96\x80") // ▀
+                } else if bot {
+                    out.write("\xe2\x96\x84") // ▄
+                } else {
+                    out.write_byte(' ')
+                }
+                x++
+            }
+            out.write_byte('\n')
+            y += 2
+        }
+        return out.into_string()
+    }
+
+    /// Renders the QR code as plain ASCII art using `dark` and `light` strings per module.
+    + fn to_ascii(quiet_zone: uint (2), dark: String ("##"), light: String ("  ")) String {
+        let total = this.size + quiet_zone * 2
+        let out = ByteBuffer.new(total * (total * 2 + 1))
+        let y: uint = 0
+        while y < total {
+            let x: uint = 0
+            while x < total {
+                out.write(this.module_with_qz(x, y, quiet_zone) ? dark : light)
+                x++
+            }
+            out.write_byte('\n')
+            y++
+        }
+        return out.into_string()
+    }
+
+    /// Width and height in pixels of the output produced by `to_png` or `to_pixels`.
+    + fn image_size(scale: uint (1), quiet_zone: uint (4)) uint {
+        let s = scale == 0 ? 1 : scale
+        return (this.size + quiet_zone * 2) * s
+    }
+
+    /// Renders raw 8-bit pixels (top row first) for use with `valk-image` or `valk-pdf`.
+    ///
+    /// `channels` selects the pixel layout: `1` for grayscale, `3` for RGB, or `4` for RGBA.
+    /// Dark modules are black (`0`), light modules are white (`255`), and alpha is opaque (`255`).
+    + fn to_pixels(scale: uint (1), quiet_zone: uint (4), channels: u8 (1)) mut &[u8] {
+        let s = scale == 0 ? 1 : scale
+        let ch: uint = channels == 4 ? 4 : (channels == 3 ? 3 : 1)
+        let total = this.size + quiet_zone * 2
+        let dim = total * s
+        let pixels = [u8]{ 255 x (dim * dim * ch) }
+
+        let my: uint = 0
+        while my < this.size {
+            let mx: uint = 0
+            while mx < this.size {
+                if this.at(mx, my) {
+                    let base_x = (mx + quiet_zone) * s
+                    let base_y = (my + quiet_zone) * s
+                    let sy: uint = 0
+                    while sy < s {
+                        let row_off = (base_y + sy) * dim
+                        let sx: uint = 0
+                        while sx < s {
+                            let at = (row_off + base_x + sx) * ch
+                            pixels[at] = 0
+                            if ch >= 3 {
+                                pixels[at + 1] = 0
+                                pixels[at + 2] = 0
+                            }
+                            sx++
+                        }
+                        sy++
+                    }
+                }
+                mx++
+            }
+            my++
+        }
+        return pixels
+    }
+
+    /// Encodes the QR code directly as a 1-bit grayscale PNG image with zero external dependencies.
+    + fn to_png(scale: uint (8), quiet_zone: uint (4)) String {
+        let s = scale == 0 ? 1 : scale
+        let total = this.size + quiet_zone * 2
+        let dim = total * s
+        let row_bytes = (dim + 7) / 8
+
+        let raw = ByteBuffer.new((row_bytes + 1) * dim)
+        let row_buf = [u8]{ 0 x row_bytes }
+
+        let my: uint = 0
+        while my < total {
+            // Build one 1-bit packed scanline for module row `my` (1 = white, 0 = black)
+            let b: uint = 0
+            while b < row_bytes {
+                row_buf[b] = 0
+                b++
+            }
+            let mx: uint = 0
+            while mx < total {
+                if !this.module_with_qz(mx, my, quiet_zone) {
+                    let px_start = mx * s
+                    let sx: uint = 0
+                    while sx < s {
+                        let px = px_start + sx
+                        row_buf[px >> 3] = row_buf[px >> 3] | (0x80.to(u8) >> (px & 7).to(u8))
+                        sx++
+                    }
+                }
+                mx++
+            }
+
+            let sy: uint = 0
+            while sy < s {
+                raw.write_byte(0) // PNG filter type 0 (None)
+                raw.write(row_buf)
+                sy++
+            }
+            my++
+        }
+
+        let compressed = compress.zlib(raw, 6)
+        let out = ByteBuffer.new(compressed.length + 128)
+        out.write(PNG_SIGNATURE)
+
+        let ihdr = ByteBuffer.new(13)
+        ihdr.write_u32_be(dim.to(u32))
+        ihdr.write_u32_be(dim.to(u32))
+        ihdr.write_byte(1) // bit depth: 1-bit
+        ihdr.write_byte(0) // color type: grayscale
+        ihdr.write_byte(0) // compression: deflate
+        ihdr.write_byte(0) // filter: adaptive
+        ihdr.write_byte(0) // interlace: none
+
+        write_png_chunk(out, "IHDR", ihdr)
+        write_png_chunk(out, "IDAT", compressed)
+        write_png_chunk(out, "IEND", "")
+        return out.into_string()
+    }
+
+    fn module_with_qz(x: uint, y: uint, qz: uint) bool {
+        if x < qz || y < qz : return false
+        let mx = x - qz
+        let my = y - qz
+        if mx >= this.size || my >= this.size : return false
+        return this.at(mx, my)
+    }
+}
+
+fn write_png_chunk(out: ByteBuffer, kind: String, data: local &[u8]) {
+    out.write_u32_be(data.length.to(u32))
+    out.write(kind)
+    out.write(data)
+    let crc = compress.crc32(data, compress.crc32(kind))
+    out.write_u32_be(crc)
+}
+
+fn write_xml_escaped(out: ByteBuffer, text: String) {
+    let i: uint = 0
+    while i < text.bytes {
+        let b = text.get(i)
+        if b == '&' : out.write("&amp;")
+        else if b == '"' : out.write("&quot;")
+        else if b == '<' : out.write("&lt;")
+        else if b == '>' : out.write("&gt;")
+        else : out.write_byte(b)
+        i++
+    }
+}

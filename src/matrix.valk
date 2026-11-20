@@ -1,0 +1,411 @@
+/// A generated QR code symbol (ISO/IEC 18004).
+///
+/// Inspect individual modules with `at(x, y)` or render to SVG, PNG, terminal UTF-8,
+/// ASCII, or raw pixels.
++ class QrCode {
+    /// Symbol version (`1..40`).
+    ~ version: uint
+    /// Width and height in modules (`21..177`, equal to `17 + 4 * version`).
+    ~ size: uint
+    /// Error correction level used to encode this symbol.
+    ~ ec: ErrorCorrection
+    /// Mask pattern selected by ISO penalty scoring (`0..7`).
+    ~ mask: u8
+    /// Encoding mode selected for the payload.
+    ~ mode: Mode
+    modules: mut &[u8]
+
+    /// Returns `true` if the module at (`x`, `y`) is dark, or `false` if light or out of bounds.
+    + fn at(x: uint, y: uint) bool {
+        if x >= this.size || y >= this.size : return false
+        return this.modules[y * this.size + x] != 0
+    }
+}
+
+class MatrixBuilder {
+    version: uint
+    size: uint
+    ec: ErrorCorrection
+    modules: mut &[u8]
+    is_func: mut &[u8]
+
+    static fn new(version: uint, ec: ErrorCorrection) SELF {
+        let size = 17 + 4 * version
+        let total = size * size
+        return SELF {
+            version: version,
+            size: size,
+            ec: ec,
+            modules: [u8]{ 0 x total },
+            is_func: [u8]{ 0 x total }
+        }
+    }
+
+    fn set_func(x: uint, y: uint, dark: bool) {
+        let idx = y * this.size + x
+        this.modules[idx] = dark ? 1 : 0
+        this.is_func[idx] = 1
+    }
+
+    fn draw_function_patterns() {
+        let size = this.size
+
+        // Timing patterns (row 6 and col 6)
+        let i: uint = 0
+        while i < size {
+            let dark = (i & 1) == 0
+            this.set_func(6, i, dark)
+            this.set_func(i, 6, dark)
+            i++
+        }
+
+        // Three finder patterns + 1-module light separators
+        this.draw_finder(3, 3)
+        this.draw_finder(size - 4, 3)
+        this.draw_finder(3, size - 4)
+
+        // Alignment patterns (versions 2..40)
+        let align = alignment_positions(this.version)
+        let count = align.length
+        let ay: uint = 0
+        while ay < count {
+            let ax: uint = 0
+            while ax < count {
+                // Skip the three corners occupied by finder patterns
+                let skip = (ax == 0 && ay == 0) || (ax == 0 && ay == count - 1) || (ax == count - 1 && ay == 0)
+                if !skip : this.draw_alignment(align[ax], align[ay])
+                ax++
+            }
+            ay++
+        }
+
+        // Reserve format info modules (written with real mask bits later) + dark module
+        this.draw_format_bits(0)
+        this.set_func(8, size - 8, true)
+
+        // Version information (versions 7..40)
+        if this.version >= 7 : this.draw_version_bits()
+    }
+
+    fn draw_finder(cx: uint, cy: uint) {
+        let size = this.size.to(int)
+        let dy: int = -4
+        while dy <= 4 {
+            let dx: int = -4
+            while dx <= 4 {
+                let x = cx.to(int) + dx
+                let y = cy.to(int) + dy
+                if x >= 0 && x < size && y >= 0 && y < size {
+                    let adx = dx < 0 ? -dx : dx
+                    let ady = dy < 0 ? -dy : dy
+                    let dist = adx > ady ? adx : ady
+                    let dark = dist != 2 && dist != 4
+                    this.set_func(x.to(uint), y.to(uint), dark)
+                }
+                dx++
+            }
+            dy++
+        }
+    }
+
+    fn draw_alignment(cx: uint, cy: uint) {
+        let dy: int = -2
+        while dy <= 2 {
+            let dx: int = -2
+            while dx <= 2 {
+                let adx = dx < 0 ? -dx : dx
+                let ady = dy < 0 ? -dy : dy
+                let dist = adx > ady ? adx : ady
+                let dark = dist != 1
+                this.set_func((cx.to(int) + dx).to(uint), (cy.to(int) + dy).to(uint), dark)
+                dx++
+            }
+            dy++
+        }
+    }
+
+    fn draw_format_bits(mask: u8) {
+        let bits = format_info_bits(this.ec, mask)
+        let size = this.size
+
+        // First copy: around top-left finder
+        let i: uint = 0
+        while i <= 5 {
+            this.set_func(8, i, ((bits >> i.to(u32)) & 1) != 0)
+            i++
+        }
+        this.set_func(8, 7, ((bits >> 6) & 1) != 0)
+        this.set_func(8, 8, ((bits >> 7) & 1) != 0)
+        this.set_func(7, 8, ((bits >> 8) & 1) != 0)
+        i = 9
+        while i < 15 {
+            this.set_func(14 - i, 8, ((bits >> i.to(u32)) & 1) != 0)
+            i++
+        }
+
+        // Second copy: top-right and bottom-left
+        i = 0
+        while i < 8 {
+            this.set_func(size - 1 - i, 8, ((bits >> i.to(u32)) & 1) != 0)
+            i++
+        }
+        i = 8
+        while i < 15 {
+            this.set_func(8, size - 15 + i, ((bits >> i.to(u32)) & 1) != 0)
+            i++
+        }
+        this.set_func(8, size - 8, true)
+    }
+
+    fn draw_version_bits() {
+        let bits = version_info_bits(this.version)
+        let size = this.size
+        let i: uint = 0
+        while i < 18 {
+            let dark = ((bits >> i.to(u32)) & 1) != 0
+            let a = size - 11 + (i % 3)
+            let b = i / 3
+            this.set_func(a, b, dark)
+            this.set_func(b, a, dark)
+            i++
+        }
+    }
+
+    fn draw_codewords(codewords: local &[u8]) {
+        let size = this.size
+        let total_bits = codewords.length * 8
+        let bit_idx: uint = 0
+        let up = true
+        let right: int = size.to(int) - 1
+
+        while right >= 1 {
+            if right == 6 : right = 5
+            let vert: uint = 0
+            while vert < size {
+                let y = up ? (size - 1 - vert) : vert
+                let j: int = 0
+                while j < 2 {
+                    let x = (right - j).to(uint)
+                    let idx = y * size + x
+                    if this.is_func[idx] == 0 {
+                        let dark = false
+                        if bit_idx < total_bits {
+                            let cw = codewords[bit_idx >> 3]
+                            dark = ((cw >> (7 - (bit_idx & 7)).to(u8)) & 1) != 0
+                            bit_idx++
+                        }
+                        this.modules[idx] = dark ? 1 : 0
+                    }
+                    j++
+                }
+                vert++
+            }
+            up = !up
+            right -= 2
+        }
+    }
+
+    fn apply_mask(mask: u8) {
+        let size = this.size
+        let y: uint = 0
+        while y < size {
+            let x: uint = 0
+            while x < size {
+                let idx = y * size + x
+                if this.is_func[idx] == 0 && mask_bit(mask, x, y) {
+                    this.modules[idx] = this.modules[idx] ^ 1
+                }
+                x++
+            }
+            y++
+        }
+    }
+
+    // ISO/IEC 18004 Section 7.8.2: Evaluation of masking results (N1 + N2 + N3 + N4).
+    fn penalty_score() uint {
+        let size = this.size
+        let mods = this.modules
+        let score: uint = 0
+
+        // N1: 5+ consecutive same-color modules in rows and columns
+        // N3: finder-like 1:1:3:1:1 with 4 light modules on either side
+        let y: uint = 0
+        while y < size {
+            let row_off = y * size
+            let run_color = mods[row_off]
+            let run_len: uint = 1
+            let x: uint = 1
+            while x < size {
+                let c = mods[row_off + x]
+                if c == run_color {
+                    run_len++
+                } else {
+                    if run_len >= 5 : score += run_len - 2
+                    run_color = c
+                    run_len = 1
+                }
+                x++
+            }
+            if run_len >= 5 : score += run_len - 2
+
+            // N3 horizontal
+            if size >= 11 {
+                x = 0
+                while x + 11 <= size {
+                    let p = row_off + x
+                    if is_finder_like_row(mods, p) : score += 40
+                    x++
+                }
+            }
+            y++
+        }
+
+        let x: uint = 0
+        while x < size {
+            let run_color = mods[x]
+            let run_len: uint = 1
+            y = 1
+            while y < size {
+                let c = mods[y * size + x]
+                if c == run_color {
+                    run_len++
+                } else {
+                    if run_len >= 5 : score += run_len - 2
+                    run_color = c
+                    run_len = 1
+                }
+                y++
+            }
+            if run_len >= 5 : score += run_len - 2
+
+            // N3 vertical
+            if size >= 11 {
+                y = 0
+                while y + 11 <= size {
+                    if is_finder_like_col(mods, x, y, size) : score += 40
+                    y++
+                }
+            }
+            x++
+        }
+
+        // N2: 2x2 blocks of same-color modules
+        y = 0
+        while y + 1 < size {
+            let r0 = y * size
+            let r1 = r0 + size
+            x = 0
+            while x + 1 < size {
+                let c = mods[r0 + x]
+                if c == mods[r0 + x + 1] && c == mods[r1 + x] && c == mods[r1 + x + 1] {
+                    score += 3
+                }
+                x++
+            }
+            y++
+        }
+
+        // N4: dark/light module balance
+        let dark: uint = 0
+        let total = size * size
+        let i: uint = 0
+        while i < total {
+            dark += mods[i].to(uint)
+            i++
+        }
+        let lhs = dark * 20
+        let rhs = total * 10
+        let diff = lhs >= rhs ? lhs - rhs : rhs - lhs
+        if diff > 0 {
+            let k = (diff - 1) / total
+            score += k * 10
+        }
+
+        return score
+    }
+}
+
+fn mask_bit(mask: u8, x: uint, y: uint) bool {
+    if mask == 0 : return ((y + x) & 1) == 0
+    if mask == 1 : return (y & 1) == 0
+    if mask == 2 : return (x % 3) == 0
+    if mask == 3 : return ((y + x) % 3) == 0
+    if mask == 4 : return (((y / 2) + (x / 3)) & 1) == 0
+    if mask == 5 : return ((y * x) & 1) + ((y * x) % 3) == 0
+    if mask == 6 : return ((((y * x) & 1) + ((y * x) % 3)) & 1) == 0
+    return ((((y + x) & 1) + ((y * x) % 3)) & 1) == 0
+}
+
+fn is_finder_like_row(mods: local &[u8], p: uint) bool {
+    // 10111010000
+    if mods[p] == 1 && mods[p + 1] == 0 && mods[p + 2] == 1 && mods[p + 3] == 1 &&
+       mods[p + 4] == 1 && mods[p + 5] == 0 && mods[p + 6] == 1 && mods[p + 7] == 0 &&
+       mods[p + 8] == 0 && mods[p + 9] == 0 && mods[p + 10] == 0 {
+        return true
+    }
+    // 00001011101
+    if mods[p] == 0 && mods[p + 1] == 0 && mods[p + 2] == 0 && mods[p + 3] == 0 &&
+       mods[p + 4] == 1 && mods[p + 5] == 0 && mods[p + 6] == 1 && mods[p + 7] == 1 &&
+       mods[p + 8] == 1 && mods[p + 9] == 0 && mods[p + 10] == 1 {
+        return true
+    }
+    return false
+}
+
+fn is_finder_like_col(mods: local &[u8], x: uint, y: uint, size: uint) bool {
+    let p0 = y * size + x
+    let p1 = p0 + size
+    let p2 = p1 + size
+    let p3 = p2 + size
+    let p4 = p3 + size
+    let p5 = p4 + size
+    let p6 = p5 + size
+    let p7 = p6 + size
+    let p8 = p7 + size
+    let p9 = p8 + size
+    let p10 = p9 + size
+    if mods[p0] == 1 && mods[p1] == 0 && mods[p2] == 1 && mods[p3] == 1 &&
+       mods[p4] == 1 && mods[p5] == 0 && mods[p6] == 1 && mods[p7] == 0 &&
+       mods[p8] == 0 && mods[p9] == 0 && mods[p10] == 0 {
+        return true
+    }
+    if mods[p0] == 0 && mods[p1] == 0 && mods[p2] == 0 && mods[p3] == 0 &&
+       mods[p4] == 1 && mods[p5] == 0 && mods[p6] == 1 && mods[p7] == 1 &&
+       mods[p8] == 1 && mods[p9] == 0 && mods[p10] == 1 {
+        return true
+    }
+    return false
+}
+
+fn build_matrix(codewords: local &[u8], version: uint, ec: ErrorCorrection, mode: Mode) QrCode {
+    let builder = MatrixBuilder.new(version, ec)
+    builder.draw_function_patterns()
+    builder.draw_codewords(codewords)
+
+    let best_mask: u8 = 0
+    let best_penalty = uint.$max
+    let m: u8 = 0
+    while m < 8 {
+        builder.apply_mask(m)
+        builder.draw_format_bits(m)
+        let score = builder.penalty_score()
+        if score < best_penalty {
+            best_penalty = score
+            best_mask = m
+        }
+        builder.apply_mask(m)
+        m++
+    }
+
+    builder.apply_mask(best_mask)
+    builder.draw_format_bits(best_mask)
+
+    return QrCode {
+        version: version,
+        size: builder.size,
+        ec: ec,
+        mask: best_mask,
+        mode: mode,
+        modules: builder.modules
+    }
+}

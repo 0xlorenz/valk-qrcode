@@ -1,0 +1,56 @@
+// Reed-Solomon error correction over GF(256) with primitive polynomial 0x11d.
+
+fn gf_mul(a: u8, b: u8) u8 {
+    let z: u8 = 0
+    let i: int = 7
+    while i >= 0 {
+        let hi = (z >> 7) & 1
+        z = (z << 1) ^ (hi != 0 ? 0x1d : 0)
+        if ((b >> i.to(u8)) & 1) != 0 : z = z ^ a
+        i--
+    }
+    return z
+}
+
+// Returns the `degree` coefficients of the monic RS generator polynomial
+// (x - a^0)(x - a^1)...(x - a^(degree - 1)), excluding the leading 1.
+fn rs_generator(degree: uint) mut &[u8] {
+    let gen = [u8]{ 0 x degree }
+    gen[degree - 1] = 1
+    let root: u8 = 1
+    let i: uint = 0
+    while i < degree {
+        let j: uint = 0
+        while j < degree {
+            gen[j] = gf_mul(gen[j], root)
+            if j + 1 < degree : gen[j] = gen[j] ^ gen[j + 1]
+            j++
+        }
+        root = gf_mul(root, 2)
+        i++
+    }
+    return gen
+}
+
+// Computes the Reed-Solomon remainder of `data` divided by `gen`.
+fn rs_remainder(data: local &[u8], gen: local &[u8]) mut &[u8] {
+    let degree = gen.length
+    let rem = [u8]{ 0 x degree }
+    let i: uint = 0
+    while i < data.length {
+        let factor = data[i] ^ rem[0]
+        let j: uint = 0
+        while j + 1 < degree {
+            rem[j] = rem[j + 1]
+            j++
+        }
+        rem[degree - 1] = 0
+        j = 0
+        while j < degree {
+            rem[j] = rem[j] ^ gf_mul(gen[j], factor)
+            j++
+        }
+        i++
+    }
+    return rem
+}

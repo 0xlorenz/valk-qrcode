@@ -1,0 +1,8 @@
+{
+    "src": ".",
+    "dependencies": {
+        "qrcode": {
+            "src": "../"
+        }
+    }
+}

@@ -1,0 +1,19 @@
+use qrcode
+
+fn main() {
+    let url = "https://valk-lang.dev"
+    let qr = qrcode.encode(url, qrcode.ErrorCorrection.medium) ! panic(E.message)
+
+    println("Encoded: " + url)
+    println("Version: " + qr.version + " (" + qr.size + "x" + qr.size + " modules, mask " + qr.mask + ")")
+    println("")
+    print(qr.to_terminal(qrcode.TerminalOptions { quiet_zone: 2, invert: true }))
+
+    let svg = qr.to_svg(qrcode.SvgOptions { module_size: 8, quiet_zone: 4 })
+    let png = qr.to_png(8, 4)
+    let pixels = qr.to_pixels(1, 4, 4)
+
+    println("SVG bytes: " + svg.bytes)
+    println("PNG bytes: " + png.bytes + " (" + qr.image_size(8, 4) + "x" + qr.image_size(8, 4) + " px)")
+    println("RGBA pixel bytes: " + pixels.length)
+}

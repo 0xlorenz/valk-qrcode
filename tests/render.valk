@@ -1,0 +1,168 @@
+use qrcode
+use valk.compress
+
+fn read_u32_be(data: local &[u8], at: uint) u32 {
+    return (data[at].to(u32) << 24) |
+        (data[at + 1].to(u32) << 16) |
+        (data[at + 2].to(u32) << 8) |
+        data[at + 3].to(u32)
+}
+
+test "SVG renderer produces valid crisp SVG" {
+    let qr = qrcode.encode("https://valk-lang.dev") ! { assert(false) return }
+    let svg = qr.to_svg()
+
+    assert(svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 33 33\" width=\"264\" height=\"264\" shape-rendering=\"crispEdges\">"))
+    assert(svg.contains("<rect width=\"100%\" height=\"100%\" fill=\"#ffffff\"/>"))
+    assert(svg.contains("<path fill=\"#000000\" d=\"M4 4h7v1h-7z"))
+    assert(svg.ends_with("\"/></svg>"))
+
+    // Custom colors and transparent background
+    let custom = qr.to_svg(qrcode.SvgOptions {
+        module_size: 4,
+        quiet_zone: 2,
+        dark: "#112233",
+        light: ""
+    })
+    assert(custom.contains("viewBox=\"0 0 29 29\" width=\"116\" height=\"116\""))
+    assert(!custom.contains("<rect"))
+    assert(custom.contains("fill=\"#112233\""))
+}
+
+test "Terminal and ASCII renderers" {
+    let qr = qrcode.encode("HELLO WORLD", qrcode.ErrorCorrection.quartile) ! { assert(false) return }
+
+    let term = qr.to_terminal(qrcode.TerminalOptions { quiet_zone: 2, invert: false })
+    let lines = term.split("\n")
+    // Trailing newline yields 1 empty element at end; total rows = 21 + 4 = 25 -> ceil(25/2) = 13 lines
+    assert(lines.length == 14)
+    assert(lines[13] == "")
+    // First line is top quiet zone (2 rows of light modules -> all spaces)
+    assert(lines[0] == "                         ")
+
+    let term_inv = qr.to_terminal(qrcode.TerminalOptions { quiet_zone: 2, invert: true })
+    assert(term_inv.contains("█"))
+    assert(term_inv.contains("▀"))
+    assert(term_inv.contains("▄"))
+
+    let ascii = qr.to_ascii(2, "##", "  ")
+    let alines = ascii.split("\n")
+    assert(alines.length == 26)
+    assert(alines[0].bytes == 50)
+    assert(alines[0] == "                                                  ")
+    // Row 2 has top-left finder pattern starting at col 2 (x = 4..18)
+    assert(alines[2].starts_with("    ##############"))
+}
+
+test "Raw pixel buffer renderer (gray, RGB, RGBA)" {
+    let qr = qrcode.encode("PIXELS") ! { assert(false) return }
+    let qz: uint = 2
+    let scale: uint = 2
+    let dim = qr.image_size(scale, qz)
+    assert(dim == (qr.size + qz * 2) * scale)
+
+    // 1-channel grayscale
+    let gray = qr.to_pixels(scale, qz, 1)
+    assert(gray.length == dim * dim)
+    // Quiet zone corner is white
+    assert(gray[0] == 255)
+    // Top-left module of finder pattern (0, 0) -> pixels (4..5, 4..5) are black
+    assert(gray[4 * dim + 4] == 0)
+    assert(gray[5 * dim + 5] == 0)
+    // Inner light ring of finder (1, 1) -> pixel (6, 6) is white
+    assert(gray[6 * dim + 6] == 255)
+
+    // 3-channel RGB
+    let rgb = qr.to_pixels(1, 1, 3)
+    let dim1 = qr.image_size(1, 1)
+    assert(rgb.length == dim1 * dim1 * 3)
+    assert(rgb[0] == 255 && rgb[1] == 255 && rgb[2] == 255)
+    let finder_off = (1 * dim1 + 1) * 3
+    assert(rgb[finder_off] == 0 && rgb[finder_off + 1] == 0 && rgb[finder_off + 2] == 0)
+
+    // 4-channel RGBA
+    let rgba = qr.to_pixels(1, 1, 4)
+    assert(rgba.length == dim1 * dim1 * 4)
+    assert(rgba[0] == 255 && rgba[1] == 255 && rgba[2] == 255 && rgba[3] == 255)
+    let rgba_finder = (1 * dim1 + 1) * 4
+    assert(rgba[rgba_finder] == 0 && rgba[rgba_finder + 1] == 0 && rgba[rgba_finder + 2] == 0 && rgba[rgba_finder + 3] == 255)
+}
+
+test "PNG renderer produces valid 1-bit PNG with verified CRCs and pixels" {
+    let qr = qrcode.encode("https://valk-lang.dev", qrcode.ErrorCorrection.medium) ! {
+        assert(false)
+        return
+    }
+    let scale: uint = 4
+    let qz: uint = 4
+    let expected_dim = qr.image_size(scale, qz)
+    let png = qr.to_png(scale, qz)
+
+    // 1. Signature
+    assert(png.bytes > 33)
+    assert(png.starts_with("\x89PNG\r\n\x1a\n"))
+
+    // 2. Walk every chunk, verify CRCs, inspect IHDR and collect IDAT
+    let pos: uint = 8
+    let seen_ihdr = false
+    let seen_iend = false
+    let idat = ByteBuffer.new(png.bytes)
+
+    while pos < png.bytes {
+        assert(pos + 12 <= png.bytes)
+        let len = read_u32_be(png, pos).to(uint)
+        let kind = png.range(pos + 4, 4)
+        assert(pos + 12 + len <= png.bytes)
+        let body = png.range(pos + 8, len)
+        let crc = read_u32_be(png, pos + 8 + len)
+        let expected_crc = compress.crc32(body, compress.crc32(kind))
+        assert(crc == expected_crc)
+
+        if kind == "IHDR" {
+            assert(len == 13)
+            assert(read_u32_be(body, 0).to(uint) == expected_dim)
+            assert(read_u32_be(body, 4).to(uint) == expected_dim)
+            assert(body.get(8) == 1)  // 1-bit depth
+            assert(body.get(9) == 0)  // grayscale
+            assert(body.get(10) == 0) // deflate
+            assert(body.get(11) == 0) // filter 0
+            assert(body.get(12) == 0) // non-interlaced
+            seen_ihdr = true
+        } else if kind == "IDAT" {
+            idat.write(body)
+        } else if kind == "IEND" {
+            assert(len == 0)
+            seen_iend = true
+        }
+        pos += 12 + len
+    }
+
+    assert(seen_ihdr)
+    assert(seen_iend)
+
+    // 3. Decompress IDAT zlib stream and verify every pixel matches qr.at(x, y)
+    let raw = compress.decompress(idat, compress.Format.zlib) ! {
+        assert(false)
+        return
+    }
+    let row_bytes = (expected_dim + 7) / 8
+    let stride = 1 + row_bytes
+    assert(raw.bytes == stride * expected_dim)
+
+    let py: uint = 0
+    while py < expected_dim {
+        assert(raw.get(py * stride) == 0) // filter byte == 0
+        let my = py / scale
+        let px: uint = 0
+        while px < expected_dim {
+            let mx = px / scale
+            let b = raw.get(py * stride + 1 + (px >> 3))
+            let bit = (b >> (7 - (px & 7)).to(u8)) & 1
+            let is_dark_qr = mx >= qz && my >= qz && mx - qz < qr.size && my - qz < qr.size && qr.at(mx - qz, my - qz)
+            // In 1-bit grayscale PNG: 0 = black (dark), 1 = white (light)
+            assert((bit == 0) == is_dark_qr)
+            px++
+        }
+        py++
+    }
+}

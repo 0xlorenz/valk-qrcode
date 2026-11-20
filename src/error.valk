@@ -1,0 +1,8 @@
+/// Thrown when input cannot be encoded as a QR code.
+///
+/// - `data_too_long`: the input exceeds the capacity of version 40 (or the requested version)
+///   at the chosen error correction level.
+/// - `invalid_version`: the requested QR version is outside `1..40`.
++ error Error (data_too_long, invalid_version) payload {
+    message: String
+}

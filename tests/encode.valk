@@ -1,0 +1,239 @@
+use qrcode
+
+fn mask_bit_ref(mask: u8, x: uint, y: uint) bool {
+    if mask == 0 : return ((y + x) & 1) == 0
+    if mask == 1 : return (y & 1) == 0
+    if mask == 2 : return (x % 3) == 0
+    if mask == 3 : return ((y + x) % 3) == 0
+    if mask == 4 : return (((y / 2) + (x / 3)) & 1) == 0
+    if mask == 5 : return ((y * x) & 1) + ((y * x) % 3) == 0
+    if mask == 6 : return ((((y * x) & 1) + ((y * x) % 3)) & 1) == 0
+    return ((((y + x) & 1) + ((y * x) % 3)) & 1) == 0
+}
+
+// Extracts all unmasked codewords from a Version 1 QR code symbol.
+fn extract_v1_codewords(qr: qrcode.QrCode) Array[u8] {
+    let size = qr.size
+    let bits = Array[u8]{}
+    let up = true
+    let right: int = size.to(int) - 1
+    while right >= 1 {
+        if right == 6 : right = 5
+        let vert: uint = 0
+        while vert < size {
+            let y = up ? (size - 1 - vert) : vert
+            let j: int = 0
+            while j < 2 {
+                let x = (right - j).to(uint)
+                let is_func = (x < 9 && y < 9) ||
+                    (x >= size - 8 && y < 9) ||
+                    (x < 9 && y >= size - 8) ||
+                    x == 6 || y == 6
+                if !is_func {
+                    let raw = qr.at(x, y) ? 1.to(u8) : 0.to(u8)
+                    let unmasked = mask_bit_ref(qr.mask, x, y) ? (raw ^ 1) : raw
+                    bits.append(unmasked)
+                }
+                j++
+            }
+            vert++
+        }
+        up = !up
+        right -= 2
+    }
+
+    let out = Array[u8]{}
+    let i: uint = 0
+    while i + 8 <= bits.length {
+        let b: u8 = 0
+        let k: uint = 0
+        while k < 8 {
+            b = (b << 1) | bits[i + k]
+            k++
+        }
+        out.append(b)
+        i += 8
+    }
+    return out
+}
+
+fn repeat_byte(ch: u8, count: uint) String {
+    let buf = ByteBuffer.new(count)
+    let i: uint = 0
+    while i < count {
+        buf.write_byte(ch)
+        i++
+    }
+    return buf.into_string()
+}
+
+test "ISO 18004 reference vector: HELLO WORLD V1-Q" {
+    let qr = qrcode.encode("HELLO WORLD", qrcode.ErrorCorrection.quartile) ! {
+        assert(false)
+        return
+    }
+    assert(qr.version == 1)
+    assert(qr.size == 21)
+    assert(qr.ec == qrcode.ErrorCorrection.quartile)
+    assert(qr.mode == qrcode.Mode.alphanumeric)
+
+    let got = extract_v1_codewords(qr)
+    // ISO/IEC 18004 canonical 13 data + 13 EC codewords for "HELLO WORLD" (V1-Q)
+    let expected = Array[u8]{
+        32, 91, 11, 120, 209, 114, 220, 77, 67, 64, 236, 17, 236,
+        168, 72, 22, 82, 217, 54, 156, 0, 46, 15, 180, 122, 16
+    }
+    assert(got.length == expected.length)
+    each expected as exp, i {
+        assert(got[i] == exp)
+    }
+}
+
+test "ISO 18004 Annex I reference vector: 01234567 V1-M" {
+    let qr = qrcode.encode("01234567", qrcode.ErrorCorrection.medium) ! {
+        assert(false)
+        return
+    }
+    assert(qr.version == 1)
+    assert(qr.size == 21)
+    assert(qr.ec == qrcode.ErrorCorrection.medium)
+    assert(qr.mode == qrcode.Mode.numeric)
+
+    let got = extract_v1_codewords(qr)
+    // ISO/IEC 18004 Annex I: 16 data + 10 EC codewords for "01234567" (V1-M)
+    let expected = Array[u8]{
+        0x10, 0x20, 0x0c, 0x56, 0x61, 0x80, 0xec, 0x11,
+        0xec, 0x11, 0xec, 0x11, 0xec, 0x11, 0xec, 0x11,
+        0xa5, 0x24, 0xd4, 0xc1, 0xed, 0x36, 0xc7, 0x87, 0x2c, 0x55
+    }
+    assert(got.length == expected.length)
+    each expected as exp, i {
+        assert(got[i] == exp)
+    }
+}
+
+test "Automatic mode selection" {
+    let num = qrcode.encode("9876543210") ! { assert(false) return }
+    assert(num.mode == qrcode.Mode.numeric)
+
+    let alnum = qrcode.encode("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:") ! { assert(false) return }
+    assert(alnum.mode == qrcode.Mode.alphanumeric)
+
+    let url = qrcode.encode("https://valk-lang.dev") ! { assert(false) return }
+    assert(url.mode == qrcode.Mode.byte)
+    assert(url.version == 2)
+    assert(url.size == 25)
+
+    let utf8 = qrcode.encode("こんにちは 🌍 Valk!") ! { assert(false) return }
+    assert(utf8.mode == qrcode.Mode.byte)
+    assert(utf8.version == 2)
+
+    let empty = qrcode.encode("") ! { assert(false) return }
+    assert(empty.version == 1)
+    assert(empty.size == 21)
+    assert(empty.mode == qrcode.Mode.byte)
+}
+
+test "Raw binary byte encoding" {
+    let raw = [u8]{ 0x00, 0x01, 0x7f, 0x80, 0xfe, 0xff }
+    let qr = qrcode.encode_bytes(raw, qrcode.ErrorCorrection.high) ! {
+        assert(false)
+        return
+    }
+    assert(qr.version == 1)
+    assert(qr.mode == qrcode.Mode.byte)
+    assert(qr.ec == qrcode.ErrorCorrection.high)
+}
+
+test "Error correction levels scale version automatically" {
+    // 18 bytes fits in V1-L (17 bytes? no, V1-L byte capacity is 17; 14 bytes fits V1-M, not V1-Q)
+    let s14 = "abcdefghijklmn"
+    let q_l = qrcode.encode(s14, qrcode.ErrorCorrection.low) ! { assert(false) return }
+    let q_m = qrcode.encode(s14, qrcode.ErrorCorrection.medium) ! { assert(false) return }
+    let q_q = qrcode.encode(s14, qrcode.ErrorCorrection.quartile) ! { assert(false) return }
+    let q_h = qrcode.encode(s14, qrcode.ErrorCorrection.high) ! { assert(false) return }
+
+    assert(q_l.version == 1)
+    assert(q_m.version == 1)
+    assert(q_q.version == 2)
+    assert(q_h.version == 2)
+}
+
+test "Version 40 maximum capacities and overflow errors" {
+    // Max capacities at Version 40-L: 7089 numeric, 4296 alphanumeric, 2953 byte
+    let num_max = qrcode.encode(repeat_byte('5', 7089), qrcode.ErrorCorrection.low) ! {
+        assert(false)
+        return
+    }
+    assert(num_max.version == 40)
+    assert(num_max.size == 177)
+    assert(num_max.mode == qrcode.Mode.numeric)
+
+    let alnum_max = qrcode.encode(repeat_byte('A', 4296), qrcode.ErrorCorrection.low) ! {
+        assert(false)
+        return
+    }
+    assert(alnum_max.version == 40)
+    assert(alnum_max.size == 177)
+    assert(alnum_max.mode == qrcode.Mode.alphanumeric)
+
+    let byte_max = qrcode.encode(repeat_byte('a', 2953), qrcode.ErrorCorrection.low) ! {
+        assert(false)
+        return
+    }
+    assert(byte_max.version == 40)
+    assert(byte_max.size == 177)
+    assert(byte_max.mode == qrcode.Mode.byte)
+
+    // One character past each max capacity must throw data_too_long
+    let num_over = false
+    qrcode.encode(repeat_byte('5', 7090), qrcode.ErrorCorrection.low) ! {
+        assert(E == .data_too_long)
+        num_over = true
+    }
+    assert(num_over)
+
+    let alnum_over = false
+    qrcode.encode(repeat_byte('A', 4297), qrcode.ErrorCorrection.low) ! {
+        assert(E == .data_too_long)
+        alnum_over = true
+    }
+    assert(alnum_over)
+
+    let byte_over = false
+    qrcode.encode(repeat_byte('a', 2954), qrcode.ErrorCorrection.low) ! {
+        assert(E == .data_too_long)
+        byte_over = true
+    }
+    assert(byte_over)
+}
+
+test "Explicit version encoding and validation" {
+    let qr7 = qrcode.encode_version("HELLO", 7, qrcode.ErrorCorrection.low) ! {
+        assert(false)
+        return
+    }
+    assert(qr7.version == 7)
+    assert(qr7.size == 45)
+
+    let bad_low = false
+    qrcode.encode_version("HI", 0) ! {
+        assert(E == .invalid_version)
+        bad_low = true
+    }
+    assert(bad_low)
+
+    let bad_high = false
+    qrcode.encode_version("HI", 41) ! {
+        assert(E == .invalid_version)
+        bad_high = true
+    }
+    assert(bad_high)
+
+    let too_small = false
+    qrcode.encode_version("THIS DOES NOT FIT IN VERSION 1 HIGH", 1, qrcode.ErrorCorrection.high) ! {
+        assert(E == .data_too_long)
+        too_small = true
+    }
+    assert(too_small)
+}
