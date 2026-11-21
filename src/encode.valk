@@ -23,13 +23,13 @@
 /// `data` does not fit in that version.
 + fn encode_version(data: local &[u8], version: uint, ec: ErrorCorrection (ErrorCorrection.medium)) QrCode !Error {
     if version < 1 || version > 40 {
-        throw .invalid_version { message: "QR code version must be between 1 and 40" }
+        throw .invalid_version("QR code version must be between 1 and 40")
     }
     let mode = select_mode(data)
     let needed = required_bits(data.length, mode, version)
     let capacity = data_codewords(version, ec) * 8
     if needed > capacity {
-        throw .data_too_long { message: "Data does not fit in QR version " + version + " at the requested error correction level" }
+        throw .data_too_long("Data does not fit in QR version " + version + " at the requested error correction level")
     }
     return encode_with(data, mode, version, ec)
 }
@@ -84,7 +84,7 @@ fn select_version(data: local &[u8], mode: Mode, ec: ErrorCorrection) uint !Erro
         if needed <= capacity : return version
         version++
     }
-    throw .data_too_long { message: "Data exceeds maximum QR code capacity" }
+    throw .data_too_long("Data exceeds maximum QR code capacity")
 }
 
 class BitBuffer {

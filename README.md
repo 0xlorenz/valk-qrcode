@@ -4,7 +4,7 @@ Pure-[Valk](https://valk-lang.dev) QR code generator implementing ISO/IEC 18004 
 error correction levels L/M/Q/H), with built-in SVG, PNG, terminal, ASCII, and raw pixel renderers.
 Zero external dependencies.
 
-Requires Valk 0.8.10 or newer.
+Requires Valk 0.9.1 or newer.
 
 ## Install
 

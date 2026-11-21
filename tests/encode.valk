@@ -188,21 +188,22 @@ test "Version 40 maximum capacities and overflow errors" {
     // One character past each max capacity must throw data_too_long
     let num_over = false
     qrcode.encode(repeat_byte('5', 7090), qrcode.ErrorCorrection.low) ! {
-        assert(E == .data_too_long)
+        assert(match E : bool { .data_too_long(_) => true default => false })
+        assert(E.to_string() == E.message)
         num_over = true
     }
     assert(num_over)
 
     let alnum_over = false
     qrcode.encode(repeat_byte('A', 4297), qrcode.ErrorCorrection.low) ! {
-        assert(E == .data_too_long)
+        assert(match E : bool { .data_too_long(_) => true default => false })
         alnum_over = true
     }
     assert(alnum_over)
 
     let byte_over = false
     qrcode.encode(repeat_byte('a', 2954), qrcode.ErrorCorrection.low) ! {
-        assert(E == .data_too_long)
+        assert(match E : bool { .data_too_long(_) => true default => false })
         byte_over = true
     }
     assert(byte_over)
@@ -218,21 +219,21 @@ test "Explicit version encoding and validation" {
 
     let bad_low = false
     qrcode.encode_version("HI", 0) ! {
-        assert(E == .invalid_version)
+        assert(match E : bool { .invalid_version(_) => true default => false })
         bad_low = true
     }
     assert(bad_low)
 
     let bad_high = false
     qrcode.encode_version("HI", 41) ! {
-        assert(E == .invalid_version)
+        assert(match E : bool { .invalid_version(_) => true default => false })
         bad_high = true
     }
     assert(bad_high)
 
     let too_small = false
     qrcode.encode_version("THIS DOES NOT FIT IN VERSION 1 HIGH", 1, qrcode.ErrorCorrection.high) ! {
-        assert(E == .data_too_long)
+        assert(match E : bool { .data_too_long(_) => true default => false })
         too_small = true
     }
     assert(too_small)

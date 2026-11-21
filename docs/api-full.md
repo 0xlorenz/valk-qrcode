@@ -7,21 +7,6 @@ Namespaces: [main](#main)
 
 # main
 
-## Errors for 'main'
-
-```js
-// Thrown when input cannot be encoded as a QR code.
-+ error Error (data_too_long, invalid_version) payload { message: String }
-```
-
-### Error
-
-Thrown when input cannot be encoded as a QR code.
-
-- `data_too_long`: the input exceeds the capacity of version 40 (or the requested version)
-  at the chosen error correction level.
-- `invalid_version`: the requested QR version is outside `1..40`.
-
 ## Enums for 'main'
 
 ```js
@@ -75,6 +60,25 @@ Throws `invalid_version` when `version` is outside `1..40` and `data_too_long` w
 `data` does not fit in that version.
 
 ## Classes for 'main'
+
+```js
+// Thrown when input cannot be encoded as a QR code.
++ union Error {
+    data_too_long(String)
+    invalid_version(String)
+
+    + get message: String
+    + fn to_string() String
+}
+```
+
+### Error
+
+Thrown when input cannot be encoded as a QR code.
+
+- `data_too_long(message)`: the input exceeds the capacity of version 40 (or the requested version)
+  at the chosen error correction level.
+- `invalid_version(message)`: the requested QR version is outside `1..40`.
 
 ```js
 // A generated QR code symbol (ISO/IEC 18004).

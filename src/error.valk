@@ -1,8 +1,20 @@
 /// Thrown when input cannot be encoded as a QR code.
 ///
-/// - `data_too_long`: the input exceeds the capacity of version 40 (or the requested version)
+/// - `data_too_long(message)`: the input exceeds the capacity of version 40 (or the requested version)
 ///   at the chosen error correction level.
-/// - `invalid_version`: the requested QR version is outside `1..40`.
-+ error Error (data_too_long, invalid_version) payload {
-    message: String
+/// - `invalid_version(message)`: the requested QR version is outside `1..40`.
++ union Error {
+    data_too_long(String)
+    invalid_version(String)
+
+    + get message: String {
+        return match this : String {
+            .data_too_long(msg) => msg
+            .invalid_version(msg) => msg
+        }
+    }
+
+    + fn to_string() String $auto {
+        return this.message
+    }
 }

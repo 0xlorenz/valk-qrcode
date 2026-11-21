@@ -7,13 +7,6 @@ Namespaces: [main](#main)
 
 # main
 
-## Errors for 'main'
-
-```js
-// Thrown when input cannot be encoded as a QR code.
-+ error Error (data_too_long, invalid_version) payload { message: String }
-```
-
 ## Enums for 'main'
 
 ```js
@@ -35,6 +28,17 @@ Namespaces: [main](#main)
 ```
 
 ## Classes for 'main'
+
+```js
+// Thrown when input cannot be encoded as a QR code.
++ union Error {
+    data_too_long(String)
+    invalid_version(String)
+
+    + get message: String
+    + fn to_string() String
+}
+```
 
 ```js
 // A generated QR code symbol (ISO/IEC 18004).
