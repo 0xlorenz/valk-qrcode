@@ -30,6 +30,8 @@ fn main() {
 }
 ```
 
+![QR code for https://valk-lang.dev](docs/valk-lang-qr.png)
+
 ## Encoding
 
 - `qrcode.encode(text, ec)` encodes UTF-8 text, automatically choosing the most compact ISO/IEC
