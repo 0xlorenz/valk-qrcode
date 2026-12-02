@@ -9,7 +9,7 @@ Requires Valk 0.9.1 or newer.
 ## Install
 
 ```
-vman install github.com/zikue/valk-qrcode
+vman install github.com/0xlorenz/valk-qrcode
 ```
 
 ## Example
