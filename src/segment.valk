@@ -1,0 +1,411 @@
+use valk.mem
+
+/// Kind of data segment in a multi-segment QR code (ISO/IEC 18004 Section 7.4).
++ enum SegmentKind {
+    /// Decimal digits `0`-`9` (3.33 bits per digit).
+    numeric
+    /// Uppercase alphanumeric set `0-9A-Z $%*+-./:` (5.5 bits per character).
+    alphanumeric
+    /// Arbitrary bytes / UTF-8 text (8 bits per byte).
+    byte
+    /// Extended Channel Interpretation (ECI) designator (`0..999999`), e.g. `26` for UTF-8.
+    eci
+}
+
+/// A validated QR code data segment (Numeric, Alphanumeric, Byte, or ECI header).
+///
+/// Combine multiple segments with `encode_segments` or `encode_segments_with_options`
+/// for mixed-mode encoding or explicit ECI (such as UTF-8 ECI 26) headers.
++ class Segment {
+    /// Encoding kind of this segment.
+    ~ kind: SegmentKind
+    /// ECI assignment number for `SegmentKind.eci` segments (`0` for data segments).
+    ~ eci_value: u32
+    _data: mut &[u8]
+
+    /// Returns a read-only view of this segment's payload bytes (empty for ECI segments).
+    + fn data() &[u8] {
+        return this._data
+    }
+
+    /// Creates a Numeric segment (`0`-`9`). Throws `SegmentError.invalid_numeric` if any byte
+    /// is outside `'0'..'9'`.
+    + static fn numeric(data: local &[u8]) SELF !SegmentError {
+        let i: uint = 0
+        while i < data.length {
+            let b = data[i]
+            if b < '0' || b > '9' {
+                throw .invalid_numeric("Numeric segment contains non-digit byte at index " + i)
+            }
+            i++
+        }
+        return SELF {
+            kind: SegmentKind.numeric,
+            eci_value: 0,
+            _data: copy_bytes(data)
+        }
+    }
+
+    /// Creates an Alphanumeric segment (`0-9A-Z $%*+-./:`). Throws `SegmentError.invalid_alphanumeric`
+    /// if any byte is outside the QR alphanumeric character set.
+    + static fn alphanumeric(data: local &[u8]) SELF !SegmentError {
+        let i: uint = 0
+        while i < data.length {
+            if alphanumeric_value(data[i]) < 0 {
+                throw .invalid_alphanumeric("Alphanumeric segment contains invalid byte at index " + i)
+            }
+            i++
+        }
+        return SELF {
+            kind: SegmentKind.alphanumeric,
+            eci_value: 0,
+            _data: copy_bytes(data)
+        }
+    }
+
+    /// Creates a Byte segment containing arbitrary bytes or UTF-8 text.
+    + static fn byte(data: local &[u8]) SELF {
+        return SELF {
+            kind: SegmentKind.byte,
+            eci_value: 0,
+            _data: copy_bytes(data)
+        }
+    }
+
+    /// Creates an Extended Channel Interpretation (ECI) header segment for `assignment` (`0..999999`).
+    ///
+    /// Use `ECI_UTF8` (`26`) or `Segment.utf8_eci()` to declare UTF-8 encoding for subsequent
+    /// byte segments. Throws `SegmentError.invalid_eci` when `assignment > 999999`.
+    + static fn eci(assignment: u32) SELF !SegmentError {
+        if assignment > MAX_ECI_ASSIGNMENT {
+            throw .invalid_eci("ECI assignment number must be between 0 and 999999")
+        }
+        return SELF {
+            kind: SegmentKind.eci,
+            eci_value: assignment,
+            _data: [u8]{ 0 x 0 }
+        }
+    }
+
+    /// Creates an ECI header segment for UTF-8 (`ECI_UTF8 = 26`).
+    + static fn utf8_eci() SELF {
+        return SELF {
+            kind: SegmentKind.eci,
+            eci_value: ECI_UTF8,
+            _data: [u8]{ 0 x 0 }
+        }
+    }
+
+    /// Splits `data` into the bit-optimal sequence of Numeric, Alphanumeric, and Byte segments
+    /// for the character-count bit widths of `version` (`1..9`, `10..26`, or `27..40`) using
+    /// exact O(n) dynamic programming.
+    + static fn optimize(data: local &[u8], version: uint (1)) Array[Segment] {
+        let out = Array[Segment]{}
+        if data.length == 0 : return out
+        if data.length > uint.$max / 6 : panic("Input too large for QR segmentation")
+        let v = version < 1 ? 1 : (version > 40 ? 40 : version)
+        let bt = [u8]{ 0 x (data.length * 6) }
+        let spans = Array[SegmentSpan]{}
+        dp_optimize_spans(data, v, bt, spans)
+        each spans as sp {
+            let slice = data.view(sp.start, sp.length)
+            out.append(Segment {
+                kind: sp.kind,
+                eci_value: 0,
+                _data: copy_bytes(slice)
+            })
+        }
+        return out
+    }
+}
+
+class SegmentSpan {
+    kind: SegmentKind
+    start: uint
+    length: uint
+}
+
+fn copy_bytes(data: local &[u8]) mut &[u8] {
+    let out = [u8]{ 0 x data.length }
+    if data.length > 0 : mem.copy(data, out)
+    return out
+}
+
+fn segment_kind_to_mode(kind: SegmentKind) Mode {
+    if kind == SegmentKind.numeric : return Mode.numeric
+    if kind == SegmentKind.alphanumeric : return Mode.alphanumeric
+    return Mode.byte
+}
+
+fn eci_bit_length(assignment: u32) uint {
+    if assignment <= 127 : return 12
+    if assignment <= 16383 : return 20
+    return 28
+}
+
+// Returns the total bit length required by `seg` at `version`, or `null` if the segment
+// length exceeds the character count indicator capacity for `version`.
+fn segment_required_bits(seg: Segment, version: uint) ?uint {
+    if seg.kind == SegmentKind.eci {
+        return eci_bit_length(seg.eci_value)
+    }
+    let mode = segment_kind_to_mode(seg.kind)
+    let cc = char_count_bits(mode, version)
+    let max_len = (1.to(uint) << cc) - 1
+    let len = seg._data.length
+    if len > max_len : return null
+    return 4 + cc + payload_bits(len, mode)
+}
+
+// Returns total bits required for all `segments` at `version`, or `null` if any segment
+// exceeds the char-count field limit or the running total exceeds max QR bit capacity.
+fn segments_required_bits(segments: local &[Segment], version: uint) ?uint {
+    let max_bits = MAX_QR_DATA_CODEWORDS * 8
+    let total: uint = 0
+    let i: uint = 0
+    while i < segments.length {
+        let bits = segment_required_bits(segments[i], version)
+        if !isset(bits) : return null
+        if bits > max_bits - total : return null
+        total += bits
+        i++
+    }
+    return total
+}
+
+// Returns total bits required for `spans` (plus optional ECI header) at `version`, or `null`
+// if any span exceeds the char-count field limit or total exceeds max QR bit capacity.
+fn spans_required_bits(spans: Array[SegmentSpan], version: uint, eci_utf8: bool) ?uint {
+    let max_bits = MAX_QR_DATA_CODEWORDS * 8
+    let total: uint = eci_utf8 ? eci_bit_length(ECI_UTF8) : 0
+    let i: uint = 0
+    while i < spans.length {
+        let sp = spans[i]
+        let mode = segment_kind_to_mode(sp.kind)
+        let cc = char_count_bits(mode, version)
+        let max_len = (1.to(uint) << cc) - 1
+        if sp.length > max_len : return null
+        let bits = 4 + cc + payload_bits(sp.length, mode)
+        if bits > max_bits - total : return null
+        total += bits
+        i++
+    }
+    return total
+}
+
+// 6-state exact O(n) dynamic-programming optimal mode switcher for ISO/IEC 18004.
+// States:
+//   0: Numeric (len % 3 == 1)
+//   1: Numeric (len % 3 == 2)
+//   2: Numeric (len % 3 == 0)
+//   3: Alphanumeric (len % 2 == 1)
+//   4: Alphanumeric (len % 2 == 0)
+//   5: Byte
+// Backtrack byte encoding:
+//   bits 0..2: previous state (0..5, or 7 at index 0)
+//   bit 3 (0x08): 1 if a new segment begins at this index, 0 if continuing previous segment.
+fn dp_optimize_spans(data: local &[u8], version: uint, bt: local mut &[u8], out: Array[SegmentSpan]) {
+    out.clear()
+    let n = data.length
+    if n == 0 : return
+
+    let cc_num = char_count_bits(Mode.numeric, version)
+    let cc_alnum = char_count_bits(Mode.alphanumeric, version)
+    let cc_byte = char_count_bits(Mode.byte, version)
+
+    let hdr_num = 4 + cc_num
+    let hdr_alnum = 4 + cc_alnum
+    let hdr_byte = 4 + cc_byte
+
+    let inf: uint = 0x3fffffff
+    let prev: [uint x 6] = { inf, inf, inf, inf, inf, inf }
+    let cur: [uint x 6] = { inf, inf, inf, inf, inf, inf }
+
+    // Index 0 initialization
+    let b0 = data[0]
+    let num0 = b0 >= '0' && b0 <= '9'
+    let alnum0 = num0 || alphanumeric_value(b0) >= 0
+
+    prev[0] = num0 ? (hdr_num + 4) : inf
+    prev[1] = inf
+    prev[2] = inf
+    prev[3] = alnum0 ? (hdr_alnum + 6) : inf
+    prev[4] = inf
+    prev[5] = hdr_byte + 8
+
+    bt[0] = 0x0f
+    bt[1] = 0x0f
+    bt[2] = 0x0f
+    bt[3] = 0x0f
+    bt[4] = 0x0f
+    bt[5] = 0x0f
+
+    let i: uint = 1
+    while i < n {
+        // Best ending state at i - 1 (for starting a new segment at i)
+        let best_cost = prev[0]
+        let best_state: u8 = 0
+        let s: uint = 1
+        while s < 6 {
+            if prev[s] < best_cost {
+                best_cost = prev[s]
+                best_state = s.to(u8)
+            }
+            s++
+        }
+
+        let b = data[i]
+        let is_num = b >= '0' && b <= '9'
+        let is_alnum = is_num || alphanumeric_value(b) >= 0
+        let base = i * 6
+
+        // State 0: Numeric len % 3 == 1
+        if is_num {
+            let cont = prev[2] < inf ? prev[2] + 4 : inf
+            let start = best_cost + hdr_num + 4
+            if cont <= start {
+                cur[0] = cont
+                bt[base] = 2
+            } else {
+                cur[0] = start
+                bt[base] = 0x08 | best_state
+            }
+        } else {
+            cur[0] = inf
+            bt[base] = 0x0f
+        }
+
+        // State 1: Numeric len % 3 == 2
+        if is_num && prev[0] < inf {
+            cur[1] = prev[0] + 3
+            bt[base + 1] = 0
+        } else {
+            cur[1] = inf
+            bt[base + 1] = 0x0f
+        }
+
+        // State 2: Numeric len % 3 == 0
+        if is_num && prev[1] < inf {
+            cur[2] = prev[1] + 3
+            bt[base + 2] = 1
+        } else {
+            cur[2] = inf
+            bt[base + 2] = 0x0f
+        }
+
+        // State 3: Alphanumeric len % 2 == 1
+        if is_alnum {
+            let cont = prev[4] < inf ? prev[4] + 6 : inf
+            let start = best_cost + hdr_alnum + 6
+            if cont <= start {
+                cur[3] = cont
+                bt[base + 3] = 4
+            } else {
+                cur[3] = start
+                bt[base + 3] = 0x08 | best_state
+            }
+        } else {
+            cur[3] = inf
+            bt[base + 3] = 0x0f
+        }
+
+        // State 4: Alphanumeric len % 2 == 0
+        if is_alnum && prev[3] < inf {
+            cur[4] = prev[3] + 5
+            bt[base + 4] = 3
+        } else {
+            cur[4] = inf
+            bt[base + 4] = 0x0f
+        }
+
+        // State 5: Byte
+        let byte_cont = prev[5] < inf ? prev[5] + 8 : inf
+        let byte_start = best_cost + hdr_byte + 8
+        if byte_cont <= byte_start {
+            cur[5] = byte_cont
+            bt[base + 5] = 5
+        } else {
+            cur[5] = byte_start
+            bt[base + 5] = 0x08 | best_state
+        }
+
+        prev[0] = cur[0]
+        prev[1] = cur[1]
+        prev[2] = cur[2]
+        prev[3] = cur[3]
+        prev[4] = cur[4]
+        prev[5] = cur[5]
+        i++
+    }
+
+    // Find best final state at n - 1
+    let state: uint = 0
+    let final_cost = prev[0]
+    let s: uint = 1
+    while s < 6 {
+        if prev[s] < final_cost {
+            final_cost = prev[s]
+            state = s
+        }
+        s++
+    }
+
+    // Backtrack segments in reverse order
+    let rev = Array[SegmentSpan]{}
+    let seg_end = n
+    let idx = n - 1
+    while true {
+        let entry = bt[idx * 6 + state]
+        let is_start = (entry & 0x08) != 0
+        if is_start || idx == 0 {
+            let kind = state <= 2 ? SegmentKind.numeric : (state <= 4 ? SegmentKind.alphanumeric : SegmentKind.byte)
+            rev.append(SegmentSpan {
+                kind: kind,
+                start: idx,
+                length: seg_end - idx
+            })
+            if idx == 0 : break
+            seg_end = idx
+        }
+        state = (entry & 0x07).to(uint)
+        idx--
+    }
+
+    // Reverse into `out`
+    let k = rev.length
+    while k > 0 {
+        k--
+        out.append(rev[k])
+    }
+}
+
+fn dominant_mode_from_segments(segments: local &[Segment]) Mode {
+    let seen = false
+    let mode = Mode.byte
+    let i: uint = 0
+    while i < segments.length {
+        let kind = segments[i].kind
+        if kind != SegmentKind.eci {
+            let m = segment_kind_to_mode(kind)
+            if !seen {
+                mode = m
+                seen = true
+            } else if m != mode {
+                return Mode.byte
+            }
+        }
+        i++
+    }
+    return mode
+}
+
+fn dominant_mode_from_spans(spans: Array[SegmentSpan]) Mode {
+    if spans.length == 0 : return Mode.byte
+    let first = segment_kind_to_mode(spans[0].kind)
+    let i: uint = 1
+    while i < spans.length {
+        if segment_kind_to_mode(spans[i].kind) != first : return Mode.byte
+        i++
+    }
+    return first
+}

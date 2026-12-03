@@ -1,6 +1,50 @@
 use valk.compress
+use valk.io
 
 value PNG_SIGNATURE ("\x89PNG\r\n\x1a\n")
+value PNG_MAX_U31 (0x7fffffff.to(uint))
+
+/// Maximum pixel width/height allowed for raster (PNG and raw pixel) rendering.
++ value MAX_IMAGE_DIMENSION (16384.to(uint))
+/// Maximum byte size allowed for a rendered raw pixel or text output buffer (256 MiB).
++ value MAX_PIXEL_BUFFER_BYTES ((256 * 1024 * 1024).to(uint))
+/// Maximum grid width/height (including quiet zones) allowed for terminal and ASCII rendering.
++ value MAX_TEXT_RENDER_DIM (4096.to(uint))
+/// Maximum `width`/`height` pixel attribute value allowed in SVG output.
++ value MAX_SVG_DIMENSION (1000000000.to(uint))
+
+/// An 8-bit RGBA color used by PNG and raw pixel renderers.
++ class Color {
+    + r: u8 (0)
+    + g: u8 (0)
+    + b: u8 (0)
+    + a: u8 (255)
+
+    /// Creates an opaque RGB color (`a = 255`).
+    + static fn rgb(r: u8, g: u8, b: u8) SELF {
+        return SELF { r: r, g: g, b: b, a: 255 }
+    }
+
+    /// Creates an RGBA color.
+    + static fn rgba(r: u8, g: u8, b: u8, a: u8) SELF {
+        return SELF { r: r, g: g, b: b, a: a }
+    }
+
+    /// Solid black (`#000000`, alpha `255`).
+    + static fn black() SELF {
+        return SELF { r: 0, g: 0, b: 0, a: 255 }
+    }
+
+    /// Solid white (`#ffffff`, alpha `255`).
+    + static fn white() SELF {
+        return SELF { r: 255, g: 255, b: 255, a: 255 }
+    }
+
+    /// Fully transparent color (`alpha = 0`).
+    + static fn transparent() SELF {
+        return SELF { r: 0, g: 0, b: 0, a: 0 }
+    }
+}
 
 /// Options for rendering a QR code as an SVG document.
 + class SvgOptions {
@@ -23,23 +67,129 @@ value PNG_SIGNATURE ("\x89PNG\r\n\x1a\n")
     + invert: bool (false)
 }
 
+/// Options for rendering a QR code as a 1-bit PNG image.
+///
+/// Default black-on-white renders as 1-bit grayscale (color type 0). Custom colors or
+/// transparency (`alpha < 255`) render as 1-bit indexed color (color type 3) with a
+/// 6-byte `PLTE` chunk and optional `tRNS` chunk.
++ class PngOptions {
+    /// Pixel size of a single module (values of `0` default to `1`).
+    + scale: uint (8)
+    /// Border width in modules around the QR code (ISO standard recommends 4).
+    + quiet_zone: uint (4)
+    /// Color for dark modules (default: opaque black).
+    + dark: Color (Color.black())
+    /// Color for light modules and quiet zone (default: opaque white).
+    /// Pass `Color.transparent()` (or any `Color` with `a < 255`) for a transparent background.
+    + light: Color (Color.white())
+    /// Zlib compression level (`0..9`, default `6`).
+    + compression: uint (6)
+}
+
+/// Options for rendering a QR code into an 8-bit raw pixel buffer.
++ class PixelOptions {
+    /// Pixel size of a single module (values of `0` default to `1`).
+    + scale: uint (1)
+    /// Border width in modules around the QR code (ISO standard recommends 4).
+    + quiet_zone: uint (4)
+    /// Pixel channel layout: `1` (grayscale), `3` (RGB), or `4` (RGBA).
+    + channels: u8 (4)
+    /// Color for dark modules (default: opaque black).
+    + dark: Color (Color.black())
+    /// Color for light modules and quiet zone (default: opaque white).
+    + light: Color (Color.white())
+}
+
+fn checked_add(a: uint, b: uint, msg: String) uint !RenderError {
+    if a > uint.$max - b : throw .dimensions_too_large(msg)
+    return a + b
+}
+
+fn checked_mul(a: uint, b: uint, msg: String) uint !RenderError {
+    if a != 0 && b > uint.$max / a : throw .dimensions_too_large(msg)
+    return a * b
+}
+
+fn color_luma(c: Color) u8 {
+    return ((77 * c.r.to(uint) + 150 * c.g.to(uint) + 29 * c.b.to(uint)) >> 8).to(u8)
+}
+
+fn validate_channels(channels: u8) uint !RenderError {
+    if channels == 1 : return 1
+    if channels == 3 : return 3
+    if channels == 4 : return 4
+    throw .invalid_channels("Pixel channels must be 1 (grayscale), 3 (RGB), or 4 (RGBA)")
+}
+
+// Writes `value` in base 10 directly to `out` with zero heap allocations.
+fn write_uint_decimal(out: ByteBuffer, value: uint) {
+    if value < 10 {
+        out.write_byte(('0'.to(uint) + value).to(u8))
+        return
+    }
+    let digits: [u8 x 20] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
+    let v = value
+    let len: uint = 0
+    while v > 0 {
+        digits[len] = ('0'.to(uint) + (v % 10)).to(u8)
+        v /= 10
+        len++
+    }
+    while len > 0 {
+        len--
+        out.write_byte(digits[len])
+    }
+}
+
 extend QrCode {
-    /// Renders the QR code as a compact, crisp SVG string.
-    + fn to_svg(options: SvgOptions (SvgOptions{})) String {
+    /// Computes the checked width/height in pixels for `to_png` / `to_pixels`, enforcing
+    /// `MAX_IMAGE_DIMENSION` and overflow checks.
+    + fn checked_image_size(scale: uint (1), quiet_zone: uint (4)) uint !RenderError {
+        let s = scale == 0 ? 1 : scale
+        let qz2 = checked_mul(quiet_zone, 2, "Quiet zone overflows image dimensions") !>
+        let total = checked_add(this.size, qz2, "Total modules overflow image dimensions") !>
+        let dim = checked_mul(total, s, "Scaled image dimensions overflow") !>
+        if dim > MAX_IMAGE_DIMENSION {
+            throw .dimensions_too_large("Image dimension " + dim + " exceeds maximum allowed " + MAX_IMAGE_DIMENSION)
+        }
+        return dim
+    }
+
+    /// Computes the exact byte length required for `to_pixels_in` / `to_pixels_with_in`,
+    /// validating `channels` (`1`, `3`, or `4`) and enforcing overflow and memory limits.
+    + fn pixel_buffer_size(scale: uint (1), quiet_zone: uint (4), channels: u8 (1)) uint !RenderError {
+        let ch = validate_channels(channels) !>
+        let dim = this.checked_image_size(scale, quiet_zone) !>
+        let pixels = checked_mul(dim, dim, "Pixel count overflows") !>
+        let bytes = checked_mul(pixels, ch, "Pixel buffer byte size overflows") !>
+        if bytes > MAX_PIXEL_BUFFER_BYTES {
+            throw .dimensions_too_large("Pixel buffer size " + bytes + " exceeds maximum allowed " + MAX_PIXEL_BUFFER_BYTES)
+        }
+        return bytes
+    }
+
+    /// Appends a compact, crisp SVG document to `out` and returns the number of bytes written.
+    + fn write_svg(out: ByteBuffer, options: SvgOptions (SvgOptions{})) uint !RenderError {
         let scale = options.module_size == 0 ? 1 : options.module_size
         let qz = options.quiet_zone
-        let total = this.size + qz * 2
-        let px = total * scale
+        let qz2 = checked_mul(qz, 2, "SVG quiet zone overflows") !>
+        let total = checked_add(this.size, qz2, "SVG viewBox overflows") !>
+        let px = checked_mul(total, scale, "SVG pixel dimensions overflow") !>
+        if total > MAX_SVG_DIMENSION || px > MAX_SVG_DIMENSION {
+            throw .dimensions_too_large("SVG dimensions exceed maximum allowed " + MAX_SVG_DIMENSION)
+        }
 
-        let out = ByteBuffer.new(this.size * this.size * 4 + 256)
+        let start_len = out.length
+        out.reserve(this.size * this.size * 4 + 256)
+
         out.write("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ")
-        out.write(total.to(String))
+        write_uint_decimal(out, total)
         out.write_byte(' ')
-        out.write(total.to(String))
+        write_uint_decimal(out, total)
         out.write("\" width=\"")
-        out.write(px.to(String))
+        write_uint_decimal(out, px)
         out.write("\" height=\"")
-        out.write(px.to(String))
+        write_uint_decimal(out, px)
         out.write("\" shape-rendering=\"crispEdges\">")
 
         if options.light.length > 0 {
@@ -52,22 +202,24 @@ extend QrCode {
         write_xml_escaped(out, options.dark)
         out.write("\" d=\"")
 
+        let size = this.size
         let y: uint = 0
-        while y < this.size {
+        while y < size {
+            let row = this.row(y)
             let x: uint = 0
-            while x < this.size {
-                if this.at(x, y) {
+            while x < size {
+                if row[x] != 0 {
                     let start = x
-                    while x < this.size && this.at(x, y) : x++
+                    while x < size && row[x] != 0 : x++
                     let run = x - start
                     out.write_byte('M')
-                    out.write((start + qz).to(String))
+                    write_uint_decimal(out, start + qz)
                     out.write_byte(' ')
-                    out.write((y + qz).to(String))
+                    write_uint_decimal(out, y + qz)
                     out.write_byte('h')
-                    out.write(run.to(String))
+                    write_uint_decimal(out, run)
                     out.write("v1h-")
-                    out.write(run.to(String))
+                    write_uint_decimal(out, run)
                     out.write_byte('z')
                 } else {
                     x++
@@ -77,26 +229,51 @@ extend QrCode {
         }
 
         out.write("\"/></svg>")
+        return out.length - start_len
+    }
+
+    /// Streams a compact, crisp SVG document to `out` and returns the number of bytes written.
+    + fn write_svg_into(out: io.Writer, options: SvgOptions (SvgOptions{})) uint !RenderError {
+        let buf = ByteBuffer.new(this.size * this.size * 4 + 256)
+        let n = this.write_svg(buf, options) !>
+        io.write_all(out, buf) ! {
+            throw .io_error("Failed to write SVG: " + E.to_string())
+        }
+        return n
+    }
+
+    /// Renders the QR code as a compact, crisp SVG string.
+    + fn to_svg(options: SvgOptions (SvgOptions{})) String {
+        let out = ByteBuffer.new(this.size * this.size * 4 + 256)
+        this.write_svg(out, options) ! panic(E.message)
         return out.into_string()
     }
 
-    /// Renders the QR code using UTF-8 half-block characters (`▀`, `▄`, `█`, ` `), packing
-    /// two module rows into each terminal line so the symbol appears square.
-    + fn to_terminal(options: TerminalOptions (TerminalOptions{})) String {
+    /// Appends UTF-8 half-block terminal output (`▀`, `▄`, `█`, ` `) to `out` and returns
+    /// the number of bytes written.
+    + fn write_terminal(out: ByteBuffer, options: TerminalOptions (TerminalOptions{})) uint !RenderError {
         let qz = options.quiet_zone
-        let total = this.size + qz * 2
+        let qz2 = checked_mul(qz, 2, "Terminal quiet zone overflows") !>
+        let total = checked_add(this.size, qz2, "Terminal dimensions overflow") !>
+        if total > MAX_TEXT_RENDER_DIM {
+            throw .dimensions_too_large("Terminal grid dimension " + total + " exceeds maximum allowed " + MAX_TEXT_RENDER_DIM)
+        }
         let inv = options.invert
-        let out = ByteBuffer.new(total * (total / 2 + 2) * 3)
+        let rows_out = (total + 1) / 2
+        let est = rows_out * (total * 3 + 1)
+        let start_len = out.length
+        out.reserve(est)
 
         let y: uint = 0
         while y < total {
+            let has_bot = y + 1 < total
             let x: uint = 0
             while x < total {
                 let top = this.module_with_qz(x, y, qz)
-                let bot = y + 1 < total ? this.module_with_qz(x, y + 1, qz) : false
+                let bot = has_bot ? this.module_with_qz(x, y + 1, qz) : false
                 if inv {
                     top = !top
-                    bot = !bot
+                    if has_bot : bot = !bot
                 }
                 if top && bot {
                     out.write("\xe2\x96\x88") // █
@@ -112,13 +289,44 @@ extend QrCode {
             out.write_byte('\n')
             y += 2
         }
+        return out.length - start_len
+    }
+
+    /// Streams UTF-8 half-block terminal output to `out` and returns the number of bytes written.
+    + fn write_terminal_into(out: io.Writer, options: TerminalOptions (TerminalOptions{})) uint !RenderError {
+        let buf = ByteBuffer.new(this.size * this.size * 2 + 128)
+        let n = this.write_terminal(buf, options) !>
+        io.write_all(out, buf) ! {
+            throw .io_error("Failed to write terminal output: " + E.to_string())
+        }
+        return n
+    }
+
+    /// Renders the QR code using UTF-8 half-block characters (`▀`, `▄`, `█`, ` `), packing
+    /// two module rows into each terminal line so the symbol appears square.
+    + fn to_terminal(options: TerminalOptions (TerminalOptions{})) String {
+        let out = ByteBuffer.new(this.size * this.size * 2 + 128)
+        this.write_terminal(out, options) ! panic(E.message)
         return out.into_string()
     }
 
-    /// Renders the QR code as plain ASCII art using `dark` and `light` strings per module.
-    + fn to_ascii(quiet_zone: uint (2), dark: String ("##"), light: String ("  ")) String {
-        let total = this.size + quiet_zone * 2
-        let out = ByteBuffer.new(total * (total * 2 + 1))
+    /// Appends plain ASCII art output to `out` and returns the number of bytes written.
+    + fn write_ascii(out: ByteBuffer, quiet_zone: uint (2), dark: String ("##"), light: String ("  ")) uint !RenderError {
+        let qz2 = checked_mul(quiet_zone, 2, "ASCII quiet zone overflows") !>
+        let total = checked_add(this.size, qz2, "ASCII dimensions overflow") !>
+        if total > MAX_TEXT_RENDER_DIM {
+            throw .dimensions_too_large("ASCII grid dimension " + total + " exceeds maximum allowed " + MAX_TEXT_RENDER_DIM)
+        }
+        let max_cell = dark.bytes >= light.bytes ? dark.bytes : light.bytes
+        let row_bytes = checked_mul(total, max_cell, "ASCII row byte size overflows") !>
+        let row_plus_nl = checked_add(row_bytes, 1, "ASCII row byte size overflows") !>
+        let max_out = checked_mul(total, row_plus_nl, "ASCII output byte size overflows") !>
+        if max_out > MAX_PIXEL_BUFFER_BYTES {
+            throw .dimensions_too_large("ASCII output size " + max_out + " exceeds maximum allowed " + MAX_PIXEL_BUFFER_BYTES)
+        }
+
+        let start_len = out.length
+        out.reserve(max_out)
         let y: uint = 0
         while y < total {
             let x: uint = 0
@@ -129,44 +337,135 @@ extend QrCode {
             out.write_byte('\n')
             y++
         }
+        return out.length - start_len
+    }
+
+    /// Streams plain ASCII art output to `out` and returns the number of bytes written.
+    + fn write_ascii_into(out: io.Writer, quiet_zone: uint (2), dark: String ("##"), light: String ("  ")) uint !RenderError {
+        let buf = ByteBuffer.new(this.size * this.size * 3 + 128)
+        let n = this.write_ascii(buf, quiet_zone, dark, light) !>
+        io.write_all(out, buf) ! {
+            throw .io_error("Failed to write ASCII output: " + E.to_string())
+        }
+        return n
+    }
+
+    /// Renders the QR code as plain ASCII art using `dark` and `light` strings per module.
+    + fn to_ascii(quiet_zone: uint (2), dark: String ("##"), light: String ("  ")) String {
+        let out = ByteBuffer.new(this.size * this.size * 3 + 128)
+        this.write_ascii(out, quiet_zone, dark, light) ! panic(E.message)
         return out.into_string()
     }
 
     /// Width and height in pixels of the output produced by `to_png` or `to_pixels`.
     + fn image_size(scale: uint (1), quiet_zone: uint (4)) uint {
-        let s = scale == 0 ? 1 : scale
-        return (this.size + quiet_zone * 2) * s
+        return this.checked_image_size(scale, quiet_zone) ! panic(E.message)
     }
 
-    /// Renders raw 8-bit pixels (top row first) for use with `valk-image` or `valk-pdf`.
-    ///
-    /// `channels` selects the pixel layout: `1` for grayscale, `3` for RGB, or `4` for RGBA.
-    /// Dark modules are black (`0`), light modules are white (`255`), and alpha is opaque (`255`).
-    + fn to_pixels(scale: uint (1), quiet_zone: uint (4), channels: u8 (1)) mut &[u8] {
-        let s = scale == 0 ? 1 : scale
-        let ch: uint = channels == 4 ? 4 : (channels == 3 ? 3 : 1)
-        let total = this.size + quiet_zone * 2
-        let dim = total * s
-        let pixels = [u8]{ 255 x (dim * dim * ch) }
+    /// Renders raw 8-bit pixels into caller-owned buffer `out` with zero heap allocations,
+    /// returning the number of bytes written (`dim * dim * channels`).
+    + fn to_pixels_in(out: local mut &[u8], scale: uint (1), quiet_zone: uint (4), channels: u8 (1)) uint !RenderError {
+        return this.to_pixels_with_in(out, PixelOptions {
+            scale: scale,
+            quiet_zone: quiet_zone,
+            channels: channels
+        }) !>
+    }
 
+    /// Renders raw 8-bit pixels with custom `options` (colors, alpha, channels, scale, quiet zone)
+    /// into caller-owned buffer `out` with zero heap allocations, returning bytes written.
+    + fn to_pixels_with_in(out: local mut &[u8], options: PixelOptions (PixelOptions{})) uint !RenderError {
+        let s = options.scale == 0 ? 1 : options.scale
+        let qz = options.quiet_zone
+        let ch = validate_channels(options.channels) !>
+        let dim = this.checked_image_size(s, qz) !>
+        let needed = this.pixel_buffer_size(s, qz, options.channels) !>
+        if out.length < needed {
+            throw .buffer_too_small("Pixel buffer length " + out.length + " is smaller than required " + needed)
+        }
+
+        // Fill background (light) color
+        if ch == 1 {
+            let light_luma = color_luma(options.light)
+            let dark_luma = color_luma(options.dark)
+            let i: uint = 0
+            while i < needed {
+                out[i] = light_luma
+                i++
+            }
+            let size = this.size
+            let my: uint = 0
+            while my < size {
+                let row = this.row(my)
+                let base_y = (my + qz) * s
+                let mx: uint = 0
+                while mx < size {
+                    if row[mx] != 0 {
+                        let base_x = (mx + qz) * s
+                        let sy: uint = 0
+                        while sy < s {
+                            let row_off = (base_y + sy) * dim + base_x
+                            let sx: uint = 0
+                            while sx < s {
+                                out[row_off + sx] = dark_luma
+                                sx++
+                            }
+                            sy++
+                        }
+                    }
+                    mx++
+                }
+                my++
+            }
+            return needed
+        }
+
+        let lr = options.light.r
+        let lg = options.light.g
+        let lb = options.light.b
+        let la = options.light.a
+        let dr = options.dark.r
+        let dg = options.dark.g
+        let db = options.dark.b
+        let da = options.dark.a
+
+        let i: uint = 0
+        if ch == 3 {
+            while i < needed {
+                out[i] = lr
+                out[i + 1] = lg
+                out[i + 2] = lb
+                i += 3
+            }
+        } else {
+            while i < needed {
+                out[i] = lr
+                out[i + 1] = lg
+                out[i + 2] = lb
+                out[i + 3] = la
+                i += 4
+            }
+        }
+
+        let size = this.size
         let my: uint = 0
-        while my < this.size {
+        while my < size {
+            let row = this.row(my)
+            let base_y = (my + qz) * s
             let mx: uint = 0
-            while mx < this.size {
-                if this.at(mx, my) {
-                    let base_x = (mx + quiet_zone) * s
-                    let base_y = (my + quiet_zone) * s
+            while mx < size {
+                if row[mx] != 0 {
+                    let base_x = (mx + qz) * s
                     let sy: uint = 0
                     while sy < s {
-                        let row_off = (base_y + sy) * dim
+                        let row_off = (base_y + sy) * dim + base_x
                         let sx: uint = 0
                         while sx < s {
-                            let at = (row_off + base_x + sx) * ch
-                            pixels[at] = 0
-                            if ch >= 3 {
-                                pixels[at + 1] = 0
-                                pixels[at + 2] = 0
-                            }
+                            let at = (row_off + sx) * ch
+                            out[at] = dr
+                            out[at + 1] = dg
+                            out[at + 2] = db
+                            if ch == 4 : out[at + 3] = da
                             sx++
                         }
                         sy++
@@ -176,67 +475,161 @@ extend QrCode {
             }
             my++
         }
+        return needed
+    }
+
+    /// Renders raw 8-bit pixels with custom `options` (colors, alpha, channels, scale, quiet zone).
+    + fn to_pixels_with(options: PixelOptions (PixelOptions{})) mut &[u8] !RenderError {
+        let needed = this.pixel_buffer_size(options.scale, options.quiet_zone, options.channels) !>
+        let pixels = [u8]{ 0 x needed }
+        this.to_pixels_with_in(pixels, options) !>
         return pixels
     }
 
-    /// Encodes the QR code directly as a 1-bit grayscale PNG image with zero external dependencies.
-    + fn to_png(scale: uint (8), quiet_zone: uint (4)) String {
-        let s = scale == 0 ? 1 : scale
-        let total = this.size + quiet_zone * 2
-        let dim = total * s
+    /// Renders raw 8-bit pixels (top row first) for use with `valk-image` or `valk-pdf`.
+    ///
+    /// `channels` selects the pixel layout: `1` for grayscale, `3` for RGB, or `4` for RGBA.
+    /// Dark modules are black (`0`), light modules are white (`255`), and alpha is opaque (`255`).
+    + fn to_pixels(scale: uint (1), quiet_zone: uint (4), channels: u8 (1)) mut &[u8] {
+        return this.to_pixels_with(PixelOptions {
+            scale: scale,
+            quiet_zone: quiet_zone,
+            channels: channels
+        }) ! panic(E.message)
+    }
+
+    /// Appends a 1-bit PNG image with `options` (grayscale black-on-white or indexed color
+    /// with custom RGB/alpha) to `out`, returning the number of bytes written.
+    + fn write_png(out: ByteBuffer, options: PngOptions (PngOptions{})) uint !RenderError {
+        let s = options.scale == 0 ? 1 : options.scale
+        let qz = options.quiet_zone
+        let dim = this.checked_image_size(s, qz) !>
+        if dim > PNG_MAX_U31 {
+            throw .dimensions_too_large("PNG dimension exceeds 2^31 - 1")
+        }
+        let total = this.size + qz * 2
         let row_bytes = (dim + 7) / 8
+        let stride = row_bytes + 1
+        let raw_len = checked_mul(stride, dim, "PNG scanline buffer size overflows") !>
+        if raw_len > MAX_PIXEL_BUFFER_BYTES {
+            throw .dimensions_too_large("PNG raw image size " + raw_len + " exceeds maximum allowed " + MAX_PIXEL_BUFFER_BYTES)
+        }
 
-        let raw = ByteBuffer.new((row_bytes + 1) * dim)
+        let raw = ByteBuffer.new(raw_len)
         let row_buf = [u8]{ 0 x row_bytes }
+        let light_row = [u8]{ 0 x row_bytes }
+        // Precompute an all-light scanline (bits 0..dim-1 set to 1) for quiet zone rows
+        let px_init: uint = 0
+        while px_init < dim {
+            light_row[px_init >> 3] = light_row[px_init >> 3] | (0x80.to(u8) >> (px_init & 7).to(u8))
+            px_init++
+        }
 
+        let size = this.size
         let my: uint = 0
         while my < total {
-            // Build one 1-bit packed scanline for module row `my` (1 = white, 0 = black)
-            let b: uint = 0
-            while b < row_bytes {
-                row_buf[b] = 0
-                b++
-            }
-            let mx: uint = 0
-            while mx < total {
-                if !this.module_with_qz(mx, my, quiet_zone) {
-                    let px_start = mx * s
-                    let sx: uint = 0
-                    while sx < s {
-                        let px = px_start + sx
-                        row_buf[px >> 3] = row_buf[px >> 3] | (0x80.to(u8) >> (px & 7).to(u8))
-                        sx++
-                    }
+            let in_qr = my >= qz && my - qz < size
+            if !in_qr {
+                let sy: uint = 0
+                while sy < s {
+                    raw.write_byte(0)
+                    raw.write(light_row)
+                    sy++
                 }
-                mx++
-            }
-
-            let sy: uint = 0
-            while sy < s {
-                raw.write_byte(0) // PNG filter type 0 (None)
-                raw.write(row_buf)
-                sy++
+            } else {
+                // Start from all-light scanline and clear bits for dark QR modules
+                let b: uint = 0
+                while b < row_bytes {
+                    row_buf[b] = light_row[b]
+                    b++
+                }
+                let qrow = this.row(my - qz)
+                let qx: uint = 0
+                while qx < size {
+                    if qrow[qx] != 0 {
+                        let px_start = (qx + qz) * s
+                        let sx: uint = 0
+                        while sx < s {
+                            let px = px_start + sx
+                            let mask = (0x80.to(u8) >> (px & 7).to(u8)) ^ 0xff
+                            row_buf[px >> 3] = row_buf[px >> 3] & mask
+                            sx++
+                        }
+                    }
+                    qx++
+                }
+                let sy: uint = 0
+                while sy < s {
+                    raw.write_byte(0) // PNG filter type 0 (None)
+                    raw.write(row_buf)
+                    sy++
+                }
             }
             my++
         }
 
-        let compressed = compress.zlib(raw, 6)
-        let out = ByteBuffer.new(compressed.length + 128)
+        let level = options.compression > 9 ? 9 : options.compression
+        let compressed = compress.zlib(raw, level)
+        if compressed.bytes > PNG_MAX_U31 {
+            throw .dimensions_too_large("Compressed PNG IDAT chunk exceeds 2^31 - 1 bytes")
+        }
+
+        let is_default_bw = options.dark.r == 0 && options.dark.g == 0 && options.dark.b == 0 && options.dark.a == 255 &&
+            options.light.r == 255 && options.light.g == 255 && options.light.b == 255 && options.light.a == 255
+
+        let start_len = out.length
+        out.reserve(compressed.bytes + 128)
         out.write(PNG_SIGNATURE)
 
         let ihdr = ByteBuffer.new(13)
         ihdr.write_u32_be(dim.to(u32))
         ihdr.write_u32_be(dim.to(u32))
         ihdr.write_byte(1) // bit depth: 1-bit
-        ihdr.write_byte(0) // color type: grayscale
+        ihdr.write_byte(is_default_bw ? 0 : 3) // color type: 0 = grayscale, 3 = indexed
         ihdr.write_byte(0) // compression: deflate
         ihdr.write_byte(0) // filter: adaptive
         ihdr.write_byte(0) // interlace: none
 
         write_png_chunk(out, "IHDR", ihdr)
+        if !is_default_bw {
+            let plte: [u8 x 6] = {
+                options.dark.r, options.dark.g, options.dark.b,
+                options.light.r, options.light.g, options.light.b
+            }
+            write_png_chunk(out, "PLTE", plte)
+            if options.light.a < 255 {
+                let trns: [u8 x 2] = { options.dark.a, options.light.a }
+                write_png_chunk(out, "tRNS", trns)
+            } else if options.dark.a < 255 {
+                let trns: [u8 x 1] = { options.dark.a }
+                write_png_chunk(out, "tRNS", trns)
+            }
+        }
         write_png_chunk(out, "IDAT", compressed)
         write_png_chunk(out, "IEND", "")
+        return out.length - start_len
+    }
+
+    /// Streams a 1-bit PNG image with `options` to `out` and returns the number of bytes written.
+    + fn write_png_into(out: io.Writer, options: PngOptions (PngOptions{})) uint !RenderError {
+        let buf = ByteBuffer.new(512)
+        let n = this.write_png(buf, options) !>
+        io.write_all(out, buf) ! {
+            throw .io_error("Failed to write PNG: " + E.to_string())
+        }
+        return n
+    }
+
+    /// Encodes the QR code as a 1-bit PNG image with custom colors, transparency, and compression.
+    + fn to_png_with(options: PngOptions (PngOptions{})) String !RenderError {
+        let out = ByteBuffer.new(512)
+        this.write_png(out, options) !>
         return out.into_string()
+    }
+
+    /// Encodes the QR code directly as a 1-bit grayscale PNG image with zero external dependencies.
+    + fn to_png(scale: uint (8), quiet_zone: uint (4)) String {
+        return this.to_png_with(PngOptions { scale: scale, quiet_zone: quiet_zone }) ! panic(E.message)
     }
 
     fn module_with_qz(x: uint, y: uint, qz: uint) bool {

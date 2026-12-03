@@ -1,3 +1,15 @@
+/// ECI assignment number for UTF-8 (ISO/IEC 18004 / AIM ECI 000026).
++ value ECI_UTF8 (26.to(u32))
+/// ECI assignment number for ISO/IEC 8859-1 Latin-1 (AIM ECI 000003).
++ value ECI_ISO_8859_1 (3.to(u32))
+
+value MAX_ECI_ASSIGNMENT (999999.to(u32))
+value MAX_QR_CAPACITY_CHARS (7089.to(uint))
+value MAX_QR_DATA_CODEWORDS (2956.to(uint))
+value MAX_QR_TOTAL_CODEWORDS (3706.to(uint))
+value MAX_QR_EC_DEGREE (30.to(uint))
+value MAX_QR_MODULES ((177 * 177).to(uint))
+
 /// Error correction level (ISO/IEC 18004 Table 12).
 ///
 /// Higher levels recover more damaged modules at the cost of lower data capacity.
@@ -77,6 +89,13 @@ fn ec_index(ec: ErrorCorrection) uint {
     return 3
 }
 
+fn ec_from_index(idx: uint) ErrorCorrection {
+    if idx == 0 : return ErrorCorrection.low
+    if idx == 1 : return ErrorCorrection.medium
+    if idx == 2 : return ErrorCorrection.quartile
+    return ErrorCorrection.high
+}
+
 // ISO/IEC 18004 Table 12: 2-bit format indicator (L=01, M=00, Q=11, H=10).
 fn ec_format_bits(ec: ErrorCorrection) u32 {
     if ec == ErrorCorrection.low : return 1
@@ -134,27 +153,33 @@ fn data_codewords(version: uint, ec: ErrorCorrection) uint {
     return total_codewords(version) - ec_codewords_per_block(version, ec) * num_ec_blocks(version, ec)
 }
 
-// Alignment pattern center coordinates along each axis (ISO/IEC 18004 Annex E).
-fn alignment_positions(version: uint) Array[uint] {
-    let positions = Array[uint]{}
-    if version == 1 : return positions
+// Maximum number of numeric digits that can fit in `version` at error correction level `ec`.
+// Used for O(1) early rejection before scanning untrusted input buffers.
+fn max_numeric_capacity(version: uint, ec: ErrorCorrection) uint {
+    let total_bits = data_codewords(version, ec) * 8
+    let header_bits = 4 + char_count_bits(Mode.numeric, version)
+    if total_bits <= header_bits : return 0
+    let avail = total_bits - header_bits
+    let rem = avail % 10
+    let extra: uint = rem >= 7 ? 2 : (rem >= 4 ? 1 : 0)
+    return (avail / 10) * 3 + extra
+}
+
+// Writes alignment pattern center coordinates for `version` into `out` (max 7 entries)
+// and returns the count (ISO/IEC 18004 Annex E). Zero heap allocations.
+fn alignment_positions_into(version: uint, out: local mut &[uint]) uint {
+    if version == 1 : return 0
     let count = version / 7 + 2
     let step: uint = version == 32 ? 26 : ((version * 4 + count * 2 + 1) / (count * 2 - 2) * 2)
-    positions.append(6)
-    let trailing = Array[uint]{}
+    out[0] = 6
     let pos = version * 4 + 10
-    let i: uint = 1
-    while i < count {
-        trailing.append(pos)
-        pos -= step
-        i++
+    let idx = count
+    while idx > 1 {
+        idx--
+        out[idx] = pos
+        if idx > 1 : pos -= step
     }
-    let k = trailing.length
-    while k > 0 {
-        k--
-        positions.append(trailing[k])
-    }
-    return positions
+    return count
 }
 
 // 15-bit BCH(15, 5) format information XORed with mask 0x5412 (ISO/IEC 18004 Annex C).

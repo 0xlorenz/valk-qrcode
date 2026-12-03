@@ -1,0 +1,705 @@
+use qrcode
+
+// ---- Helpers for full-version codeword extraction & RS verification ----
+
+fn test_mask_bit(mask: u8, x: uint, y: uint) bool {
+    if mask == 0 : return ((y + x) & 1) == 0
+    if mask == 1 : return (y & 1) == 0
+    if mask == 2 : return (x % 3) == 0
+    if mask == 3 : return ((y + x) % 3) == 0
+    if mask == 4 : return (((y / 2) + (x / 3)) & 1) == 0
+    if mask == 5 : return ((y * x) & 1) + ((y * x) % 3) == 0
+    if mask == 6 : return ((((y * x) & 1) + ((y * x) % 3)) & 1) == 0
+    return ((((y + x) & 1) + ((y * x) % 3)) & 1) == 0
+}
+
+fn test_alignment_positions(version: uint) Array[uint] {
+    let out = Array[uint]{}
+    if version == 1 : return out
+    let count = version / 7 + 2
+    let step: uint = version == 32 ? 26 : ((version * 4 + count * 2 + 1) / (count * 2 - 2) * 2)
+    out.append(6)
+    let trailing = Array[uint]{}
+    let pos = version * 4 + 10
+    let i: uint = 1
+    while i < count {
+        trailing.append(pos)
+        pos -= step
+        i++
+    }
+    let k = trailing.length
+    while k > 0 {
+        k--
+        out.append(trailing[k])
+    }
+    return out
+}
+
+// Extracts all unmasked codewords from ANY Version 1..40 QR code symbol.
+fn extract_all_codewords(qr: qrcode.QrCode) Array[u8] {
+    let size = qr.size
+    let v = qr.version
+    let func = [u8]{ 0 x (size * size) }
+
+    // Timing patterns
+    let i: uint = 0
+    while i < size {
+        func[i * size + 6] = 1
+        func[6 * size + i] = 1
+        i++
+    }
+    // Finder + separator + format areas around 3 corners
+    let y: uint = 0
+    while y < 9 {
+        let x: uint = 0
+        while x < 9 {
+            func[y * size + x] = 1
+            x++
+        }
+        y++
+    }
+    y = 0
+    while y < 9 {
+        let x = size - 8
+        while x < size {
+            func[y * size + x] = 1
+            x++
+        }
+        y++
+    }
+    y = size - 8
+    while y < size {
+        let x: uint = 0
+        while x < 9 {
+            func[y * size + x] = 1
+            x++
+        }
+        y++
+    }
+
+    // Alignment patterns
+    let align = test_alignment_positions(v)
+    let ac = align.length
+    let ay: uint = 0
+    while ay < ac {
+        let ax: uint = 0
+        while ax < ac {
+            let skip = (ax == 0 && ay == 0) || (ax == 0 && ay == ac - 1) || (ax == ac - 1 && ay == 0)
+            if !skip {
+                let cx = align[ax]
+                let cy = align[ay]
+                let dy: int = -2
+                while dy <= 2 {
+                    let dx: int = -2
+                    while dx <= 2 {
+                        let px = (cx.to(int) + dx).to(uint)
+                        let py = (cy.to(int) + dy).to(uint)
+                        func[py * size + px] = 1
+                        dx++
+                    }
+                    dy++
+                }
+            }
+            ax++
+        }
+        ay++
+    }
+
+    // Version info (V7..40)
+    if v >= 7 {
+        i = 0
+        while i < 18 {
+            let a = size - 11 + (i % 3)
+            let b = i / 3
+            func[b * size + a] = 1
+            func[a * size + b] = 1
+            i++
+        }
+    }
+
+    // Zig-zag read
+    let bits = Array[u8]{}
+    let up = true
+    let right: int = size.to(int) - 1
+    while right >= 1 {
+        if right == 6 : right = 5
+        let vert: uint = 0
+        while vert < size {
+            let ry = up ? (size - 1 - vert) : vert
+            let j: int = 0
+            while j < 2 {
+                let rx = (right - j).to(uint)
+                if func[ry * size + rx] == 0 {
+                    let raw: u8 = qr.at(rx, ry) ? 1 : 0
+                    let unmasked: u8 = test_mask_bit(qr.mask, rx, ry) ? (raw ^ 1) : raw
+                    bits.append(unmasked)
+                }
+                j++
+            }
+            vert++
+        }
+        up = !up
+        right -= 2
+    }
+
+    let out = Array[u8]{}
+    i = 0
+    while i + 8 <= bits.length {
+        let b: u8 = 0
+        let k: uint = 0
+        while k < 8 {
+            b = (b << 1) | bits[i + k]
+            k++
+        }
+        out.append(b)
+        i += 8
+    }
+    return out
+}
+
+// Reference GF(256) bit-loop multiplication (independent of library lookup table).
+fn ref_gf_mul(a: u8, b: u8) u8 {
+    let z: u8 = 0
+    let i: int = 7
+    while i >= 0 {
+        let hi = (z >> 7) & 1
+        z = (z << 1) ^ (hi != 0 ? 0x1d : 0)
+        if ((b >> i.to(u8)) & 1) != 0 : z = z ^ a
+        i--
+    }
+    return z
+}
+
+// Evaluates polynomial `block` (MSB-first coefficients) at `x` in GF(256).
+fn gf_poly_eval(block: Array[u8], x: u8) u8 {
+    let acc: u8 = 0
+    let i: uint = 0
+    while i < block.length {
+        acc = ref_gf_mul(acc, x) ^ block[i]
+        i++
+    }
+    return acc
+}
+
+// Verifies that `block` (data + ec_len EC bytes) is divisible by RS generator (x-a^0)...(x-a^(ec_len-1)).
+fn assert_valid_rs_block(block: Array[u8], ec_len: uint) {
+    let root: u8 = 1
+    let i: uint = 0
+    while i < ec_len {
+        assert(gf_poly_eval(block, root) == 0)
+        root = ref_gf_mul(root, 2)
+        i++
+    }
+}
+
+// De-interleaves all codewords of a QR symbol into sequential data codewords and verifies
+// every individual RS block has zero syndrome at all generator roots.
+fn deinterleave_and_verify_rs(
+    all_cw: Array[u8],
+    num_blocks: uint,
+    ec_len: uint
+) Array[u8] {
+    let total_cw = all_cw.length
+    let num_short = num_blocks - (total_cw % num_blocks)
+    let short_block_len = total_cw / num_blocks
+    let short_data_len = short_block_len - ec_len
+    let data_total = total_cw - num_blocks * ec_len
+
+    let data_out = Array[u8]{}
+    let b: uint = 0
+    while b < num_blocks {
+        let is_long = b >= num_short
+        let block = Array[u8]{}
+        let p: uint = 0
+        while p < short_data_len {
+            let cw = all_cw[p * num_blocks + b]
+            block.append(cw)
+            data_out.append(cw)
+            p++
+        }
+        if is_long {
+            let cw = all_cw[short_data_len * num_blocks + (b - num_short)]
+            block.append(cw)
+            data_out.append(cw)
+        }
+        p = 0
+        while p < ec_len {
+            block.append(all_cw[data_total + p * num_blocks + b])
+            p++
+        }
+        assert_valid_rs_block(block, ec_len)
+        b++
+    }
+    assert(data_out.length == data_total)
+    return data_out
+}
+
+fn read_bits_from(cw: Array[u8], bit_pos: uint, count: uint) uint {
+    let val: uint = 0
+    let i: uint = 0
+    while i < count {
+        let p = bit_pos + i
+        let bit = ((cw[p >> 3] >> (7 - (p & 7)).to(u8)) & 1).to(uint)
+        val = (val << 1) | bit
+        i++
+    }
+    return val
+}
+
+fn assert_qr_equal(a: qrcode.QrCode, b: qrcode.QrCode) {
+    assert(a.version == b.version)
+    assert(a.size == b.size)
+    assert(a.ec == b.ec)
+    assert(a.mask == b.mask)
+    assert(a.mode == b.mode)
+    let ma = a.modules()
+    let mb = b.modules()
+    assert(ma.length == mb.length)
+    let i: uint = 0
+    while i < ma.length {
+        assert(ma[i] == mb[i])
+        i++
+    }
+}
+
+// ---- Multi-block RS interleaving & version-group boundary tests ----
+
+test "Multi-block RS interleaving with unequal short/long blocks (V5-Q, V10-M, V40-H)" {
+    // V5-Q: 4 blocks (2 short of 15 + 2 long of 16), 18 EC/block -> 62 data + 72 EC = 134 total
+    let payload5 = "MULTI-BLOCK-V5-Q-INTERLEAVING-TEST-0123456789"
+    let qr5 = qrcode.encode_version(payload5, 5, qrcode.ErrorCorrection.quartile) ! { assert(false) return }
+    let cw5 = extract_all_codewords(qr5)
+    assert(cw5.length == 134)
+    let data5 = deinterleave_and_verify_rs(cw5, 4, 18)
+    assert(data5.length == 62)
+    // Mode = Alphanumeric (2), char count (9 bits for V5) = payload5.bytes
+    assert(read_bits_from(data5, 0, 4) == 2)
+    assert(read_bits_from(data5, 4, 9) == payload5.bytes)
+
+    // V10-M: 5 blocks (4 short of 43 + 1 long of 44), 26 EC/block -> 216 data + 130 EC = 346 total
+    let payload10 = "version-10-medium-multi-block-interleaving-check-abcdefghij0123456789"
+    let qr10 = qrcode.encode_version(payload10, 10, qrcode.ErrorCorrection.medium) ! { assert(false) return }
+    let cw10 = extract_all_codewords(qr10)
+    assert(cw10.length == 346)
+    let data10 = deinterleave_and_verify_rs(cw10, 5, 26)
+    assert(data10.length == 216)
+    // Byte mode (4), 16-bit char count for V10
+    assert(read_bits_from(data10, 0, 4) == 4)
+    assert(read_bits_from(data10, 4, 16) == payload10.bytes)
+    let idx: uint = 0
+    while idx < payload10.bytes {
+        assert(read_bits_from(data10, 20 + idx * 8, 8) == payload10.get(idx).to(uint))
+        idx++
+    }
+
+    // V40-H: 81 blocks (20 short of 15 + 61 long of 16), 30 EC/block -> 1276 data + 2430 EC = 3706 total
+    let payload40 = "V40-HIGH-81-BLOCKS-TEST-lowercase-and-0123456789"
+    let qr40 = qrcode.encode_version(payload40, 40, qrcode.ErrorCorrection.high) ! { assert(false) return }
+    let cw40 = extract_all_codewords(qr40)
+    assert(cw40.length == 3706)
+    let data40 = deinterleave_and_verify_rs(cw40, 81, 30)
+    assert(data40.length == 1276)
+    assert(read_bits_from(data40, 0, 4) == 4)
+    assert(read_bits_from(data40, 4, 16) == payload40.bytes)
+    idx = 0
+    while idx < payload40.bytes {
+        assert(read_bits_from(data40, 20 + idx * 8, 8) == payload40.get(idx).to(uint))
+        idx++
+    }
+}
+
+test "Byte mode, numeric remainders (0/1/2), and alphanumeric even/odd exact codewords" {
+    // Byte mode: "abc" at V1-M (16 data + 10 EC = 26)
+    let qr_b = qrcode.encode("abc", qrcode.ErrorCorrection.medium) ! { assert(false) return }
+    let cw_b = extract_all_codewords(qr_b)
+    let db = deinterleave_and_verify_rs(cw_b, 1, 10)
+    assert(read_bits_from(db, 0, 4) == 4)   // Byte mode
+    assert(read_bits_from(db, 4, 8) == 3)   // len 3
+    assert(read_bits_from(db, 12, 8) == 'a'.to(uint))
+    assert(read_bits_from(db, 20, 8) == 'b'.to(uint))
+    assert(read_bits_from(db, 28, 8) == 'c'.to(uint))
+    assert(read_bits_from(db, 36, 4) == 0)  // terminator
+    assert(db[5] == 0xec)
+    assert(db[6] == 0x11)
+
+    // Numeric remainder 0: "123" (3 digits -> 10 bits = 123)
+    let qr_n0 = qrcode.encode("123", qrcode.ErrorCorrection.medium) ! { assert(false) return }
+    let dn0 = deinterleave_and_verify_rs(extract_all_codewords(qr_n0), 1, 10)
+    assert(read_bits_from(dn0, 0, 4) == 1)
+    assert(read_bits_from(dn0, 4, 10) == 3)
+    assert(read_bits_from(dn0, 14, 10) == 123)
+
+    // Numeric remainder 1: "1234" (3 digits -> 10 bits = 123, 1 digit -> 4 bits = 4)
+    let qr_n1 = qrcode.encode("1234", qrcode.ErrorCorrection.medium) ! { assert(false) return }
+    let dn1 = deinterleave_and_verify_rs(extract_all_codewords(qr_n1), 1, 10)
+    assert(read_bits_from(dn1, 0, 4) == 1)
+    assert(read_bits_from(dn1, 4, 10) == 4)
+    assert(read_bits_from(dn1, 14, 10) == 123)
+    assert(read_bits_from(dn1, 24, 4) == 4)
+
+    // Numeric remainder 2: "12345" (3 digits -> 10 bits = 123, 2 digits -> 7 bits = 45)
+    let qr_n2 = qrcode.encode("12345", qrcode.ErrorCorrection.medium) ! { assert(false) return }
+    let dn2 = deinterleave_and_verify_rs(extract_all_codewords(qr_n2), 1, 10)
+    assert(read_bits_from(dn2, 0, 4) == 1)
+    assert(read_bits_from(dn2, 4, 10) == 5)
+    assert(read_bits_from(dn2, 14, 10) == 123)
+    assert(read_bits_from(dn2, 24, 7) == 45)
+
+    // Alphanumeric even: "AB" (A=10, B=11 -> 10*45+11 = 461 in 11 bits)
+    let qr_ae = qrcode.encode("AB", qrcode.ErrorCorrection.medium) ! { assert(false) return }
+    let dae = deinterleave_and_verify_rs(extract_all_codewords(qr_ae), 1, 10)
+    assert(read_bits_from(dae, 0, 4) == 2)
+    assert(read_bits_from(dae, 4, 9) == 2)
+    assert(read_bits_from(dae, 13, 11) == 461)
+
+    // Alphanumeric odd: "ABC" (AB=461 in 11 bits, C=12 in 6 bits)
+    let qr_ao = qrcode.encode("ABC", qrcode.ErrorCorrection.medium) ! { assert(false) return }
+    let dao = deinterleave_and_verify_rs(extract_all_codewords(qr_ao), 1, 10)
+    assert(read_bits_from(dao, 0, 4) == 2)
+    assert(read_bits_from(dao, 4, 9) == 3)
+    assert(read_bits_from(dao, 13, 11) == 461)
+    assert(read_bits_from(dao, 24, 6) == 12)
+}
+
+test "Version-group char_count_bits transitions (V9->V10 and V26->V27)" {
+    // V9-L: 2 blocks, 30 EC/block; V10-L: 4 blocks, 18 EC/block
+    // V26-L: 12 blocks, 28 EC/block; V27-L: 12 blocks, 30 EC/block
+
+    // Numeric: 10 bits (V9) -> 12 bits (V10) -> 12 bits (V26) -> 14 bits (V27)
+    let qn9 = qrcode.encode_version("123", 9, qrcode.ErrorCorrection.low) ! { assert(false) return }
+    let dn9 = deinterleave_and_verify_rs(extract_all_codewords(qn9), 2, 30)
+    assert(read_bits_from(dn9, 0, 4) == 1)
+    assert(read_bits_from(dn9, 4, 10) == 3)
+    assert(read_bits_from(dn9, 14, 10) == 123)
+
+    let qn10 = qrcode.encode_version("123", 10, qrcode.ErrorCorrection.low) ! { assert(false) return }
+    let dn10 = deinterleave_and_verify_rs(extract_all_codewords(qn10), 4, 18)
+    assert(read_bits_from(dn10, 0, 4) == 1)
+    assert(read_bits_from(dn10, 4, 12) == 3)
+    assert(read_bits_from(dn10, 16, 10) == 123)
+
+    let qn26 = qrcode.encode_version("123", 26, qrcode.ErrorCorrection.low) ! { assert(false) return }
+    let dn26 = deinterleave_and_verify_rs(extract_all_codewords(qn26), 12, 28)
+    assert(read_bits_from(dn26, 0, 4) == 1)
+    assert(read_bits_from(dn26, 4, 12) == 3)
+    assert(read_bits_from(dn26, 16, 10) == 123)
+
+    let qn27 = qrcode.encode_version("123", 27, qrcode.ErrorCorrection.low) ! { assert(false) return }
+    let dn27 = deinterleave_and_verify_rs(extract_all_codewords(qn27), 12, 30)
+    assert(read_bits_from(dn27, 0, 4) == 1)
+    assert(read_bits_from(dn27, 4, 14) == 3)
+    assert(read_bits_from(dn27, 18, 10) == 123)
+
+    // Alphanumeric: 9 bits (V9) -> 11 bits (V10) -> 11 bits (V26) -> 13 bits (V27)
+    let qa9 = qrcode.encode_version("AB", 9, qrcode.ErrorCorrection.low) ! { assert(false) return }
+    let da9 = deinterleave_and_verify_rs(extract_all_codewords(qa9), 2, 30)
+    assert(read_bits_from(da9, 4, 9) == 2)
+    assert(read_bits_from(da9, 13, 11) == 461)
+
+    let qa10 = qrcode.encode_version("AB", 10, qrcode.ErrorCorrection.low) ! { assert(false) return }
+    let da10 = deinterleave_and_verify_rs(extract_all_codewords(qa10), 4, 18)
+    assert(read_bits_from(da10, 4, 11) == 2)
+    assert(read_bits_from(da10, 15, 11) == 461)
+
+    let qa27 = qrcode.encode_version("AB", 27, qrcode.ErrorCorrection.low) ! { assert(false) return }
+    let da27 = deinterleave_and_verify_rs(extract_all_codewords(qa27), 12, 30)
+    assert(read_bits_from(da27, 4, 13) == 2)
+    assert(read_bits_from(da27, 17, 11) == 461)
+
+    // Byte: 8 bits (V9) -> 16 bits (V10) -> 16 bits (V27)
+    let qb9 = qrcode.encode_version("xy", 9, qrcode.ErrorCorrection.low) ! { assert(false) return }
+    let db9 = deinterleave_and_verify_rs(extract_all_codewords(qb9), 2, 30)
+    assert(read_bits_from(db9, 4, 8) == 2)
+    assert(read_bits_from(db9, 12, 8) == 'x'.to(uint))
+
+    let qb10 = qrcode.encode_version("xy", 10, qrcode.ErrorCorrection.low) ! { assert(false) return }
+    let db10 = deinterleave_and_verify_rs(extract_all_codewords(qb10), 4, 18)
+    assert(read_bits_from(db10, 4, 16) == 2)
+    assert(read_bits_from(db10, 20, 8) == 'x'.to(uint))
+}
+
+// ---- Segment, ECI, and DP Optimal Mode Switching tests ----
+
+test "Segment validation and SegmentError handling" {
+    let sn = qrcode.Segment.numeric("0123456789") ! { assert(false) return }
+    assert(sn.kind == qrcode.SegmentKind.numeric)
+    assert(sn.data().length == 10)
+
+    let bad_num = false
+    qrcode.Segment.numeric("123A") ! {
+        assert(match E : bool { .invalid_numeric(_) => true default => false })
+        assert(E.to_string() == E.message)
+        bad_num = true
+    }
+    assert(bad_num)
+
+    let sa = qrcode.Segment.alphanumeric("HELLO $%*+-./:") ! { assert(false) return }
+    assert(sa.kind == qrcode.SegmentKind.alphanumeric)
+    assert(sa.data().length == 14)
+
+    let bad_alnum = false
+    qrcode.Segment.alphanumeric("hello") ! {
+        assert(match E : bool { .invalid_alphanumeric(_) => true default => false })
+        assert(E.to_string() == E.message)
+        bad_alnum = true
+    }
+    assert(bad_alnum)
+
+    let se = qrcode.Segment.eci(26) ! { assert(false) return }
+    assert(se.kind == qrcode.SegmentKind.eci)
+    assert(se.eci_value == qrcode.ECI_UTF8)
+    assert(se.data().length == 0)
+
+    let bad_eci = false
+    qrcode.Segment.eci(1000000) ! {
+        assert(match E : bool { .invalid_eci(_) => true default => false })
+        assert(E.to_string() == E.message)
+        bad_eci = true
+    }
+    assert(bad_eci)
+}
+
+test "Multi-segment encoding and 1/2/3-byte ECI headers exact bitstream" {
+    // 1-byte ECI (26 = UTF-8) + Byte ("ab") + Numeric ("123")
+    let s0 = qrcode.Segment.utf8_eci()
+    let s1 = qrcode.Segment.byte("ab")
+    let s2 = qrcode.Segment.numeric("123") ! { assert(false) return }
+    let segs = Array[qrcode.Segment]{ s0, s1, s2 }
+    let qr = qrcode.encode_segments(segs, qrcode.ErrorCorrection.medium) ! { assert(false) return }
+    assert(qr.version == 1)
+    assert(qr.mode == qrcode.Mode.byte)
+
+    let d = deinterleave_and_verify_rs(extract_all_codewords(qr), 1, 10)
+    // ECI 26: mode 0111 (7) + 8-bit 26 (0x1a)
+    assert(read_bits_from(d, 0, 4) == 7)
+    assert(read_bits_from(d, 4, 8) == 26)
+    // Byte "ab": mode 0100 (4) + 8-bit len 2 + 'a' + 'b'
+    assert(read_bits_from(d, 12, 4) == 4)
+    assert(read_bits_from(d, 16, 8) == 2)
+    assert(read_bits_from(d, 24, 8) == 'a'.to(uint))
+    assert(read_bits_from(d, 32, 8) == 'b'.to(uint))
+    // Numeric "123": mode 0001 (1) + 10-bit len 3 + 10-bit 123
+    assert(read_bits_from(d, 40, 4) == 1)
+    assert(read_bits_from(d, 44, 10) == 3)
+    assert(read_bits_from(d, 54, 10) == 123)
+
+    // 2-byte ECI (128 -> 0x8080) and 3-byte ECI (999999 -> 0xcf423f)
+    let e2 = qrcode.Segment.eci(128) ! { assert(false) return }
+    let e3 = qrcode.Segment.eci(999999) ! { assert(false) return }
+    let qr_eci = qrcode.encode_segments(Array[qrcode.Segment]{ e2, e3 }, qrcode.ErrorCorrection.medium) ! { assert(false) return }
+    let de = deinterleave_and_verify_rs(extract_all_codewords(qr_eci), 1, 10)
+    assert(read_bits_from(de, 0, 4) == 7)
+    assert(read_bits_from(de, 4, 16) == 0x8080)
+    assert(read_bits_from(de, 20, 4) == 7)
+    assert(read_bits_from(de, 24, 24) == (0xc00000 | 999999))
+
+    // Empty segments list produces valid V1 symbol
+    let qr_empty = qrcode.encode_segments(Array[qrcode.Segment]{}, qrcode.ErrorCorrection.medium) ! { assert(false) return }
+    assert(qr_empty.version == 1)
+
+    // EncodeOptions { eci_utf8: true } prepends ECI 26 automatically
+    let qr_utf8 = qrcode.encode_with_options("hi", qrcode.EncodeOptions {
+        ec: qrcode.ErrorCorrection.medium,
+        eci_utf8: true
+    }) ! { assert(false) return }
+    let du = deinterleave_and_verify_rs(extract_all_codewords(qr_utf8), 1, 10)
+    assert(read_bits_from(du, 0, 4) == 7)
+    assert(read_bits_from(du, 4, 8) == 26)
+    assert(read_bits_from(du, 12, 4) == 4)
+    assert(read_bits_from(du, 16, 8) == 2)
+    assert(read_bits_from(du, 24, 8) == 'h'.to(uint))
+    assert(read_bits_from(du, 32, 8) == 'i'.to(uint))
+}
+
+test "DP optimal mixed-mode segmentation minimizes version and encodes exact payload" {
+    // Mixed Alnum + Numeric: single-mode Alnum needs V3-M (42 chars -> 4+9+21*11 = 244 > 224 bits),
+    // while optimal Alnum(22) + Numeric(20) needs 134 + 81 = 215 <= 224 -> fits V2-M!
+    let mixed = "HTTPS://VALK-LANG.DEV/12345678901234567890"
+    let single = qrcode.encode(mixed, qrcode.ErrorCorrection.medium) ! { assert(false) return }
+    let opt = qrcode.encode_optimal(mixed, qrcode.ErrorCorrection.medium) ! { assert(false) return }
+    assert(single.version == 3)
+    assert(opt.version == 2)
+
+    let segs = qrcode.Segment.optimize(mixed, 2)
+    assert(segs.length == 2)
+    assert(segs[0].kind == qrcode.SegmentKind.alphanumeric)
+    assert(segs[1].kind == qrcode.SegmentKind.numeric)
+
+    // Verify encode_optimal matches encode_segments(Segment.optimize(...)) bit-for-bit
+    let manual = qrcode.encode_segments(segs, qrcode.ErrorCorrection.medium) ! { assert(false) return }
+    assert_qr_equal(opt, manual)
+
+    // Mixed lowercase Byte + long Numeric: single-mode Byte needs V2-M (23 bytes -> 196 > 128),
+    // while optimal Byte("id:")(36 bits) + Numeric(20 digits)(81 bits) = 117 <= 128 -> fits V1-M!
+    let mixed2 = "id:12345678901234567890"
+    let single2 = qrcode.encode(mixed2, qrcode.ErrorCorrection.medium) ! { assert(false) return }
+    let opt2 = qrcode.encode_optimal(mixed2, qrcode.ErrorCorrection.medium) ! { assert(false) return }
+    assert(single2.version == 2)
+    assert(opt2.version == 1)
+
+    // Verify exact decoded bitstream of opt2
+    let d2 = deinterleave_and_verify_rs(extract_all_codewords(opt2), 1, 10)
+    assert(read_bits_from(d2, 0, 4) == 4)   // Byte
+    assert(read_bits_from(d2, 4, 8) == 3)   // "id:"
+    assert(read_bits_from(d2, 12, 8) == 'i'.to(uint))
+    assert(read_bits_from(d2, 20, 8) == 'd'.to(uint))
+    assert(read_bits_from(d2, 28, 8) == ':'.to(uint))
+    assert(read_bits_from(d2, 36, 4) == 1)  // Numeric
+    assert(read_bits_from(d2, 40, 10) == 20)
+    assert(read_bits_from(d2, 50, 10) == 123)
+    assert(read_bits_from(d2, 60, 10) == 456)
+
+    // Single-character and empty optimize edge cases
+    assert(qrcode.Segment.optimize("", 1).length == 0)
+    let one_d = qrcode.Segment.optimize("7", 1)
+    assert(one_d.length == 1 && one_d[0].kind == qrcode.SegmentKind.numeric)
+    let one_a = qrcode.Segment.optimize("Z", 1)
+    assert(one_a.length == 1 && one_a[0].kind == qrcode.SegmentKind.alphanumeric)
+    let one_b = qrcode.Segment.optimize("z", 1)
+    assert(one_b.length == 1 && one_b[0].kind == qrcode.SegmentKind.byte)
+}
+
+// ---- EncodeOptions tests ----
+
+test "EncodeOptions: boost_ecc, min_version/max_version, and explicit mask" {
+    // boost_ecc: "HI" fits V1-H (7 bytes), so requesting low with boost_ecc upgrades to high!
+    let boosted = qrcode.encode_with_options("HI", qrcode.EncodeOptions {
+        ec: qrcode.ErrorCorrection.low,
+        boost_ecc: true
+    }) ! { assert(false) return }
+    assert(boosted.version == 1)
+    assert(boosted.ec == qrcode.ErrorCorrection.high)
+
+    // Partial boost: 12 lowercase bytes fits V1-M (14 bytes) but NOT V1-Q (11 bytes)
+    let partial = qrcode.encode_with_options("abcdefghijkl", qrcode.EncodeOptions {
+        ec: qrcode.ErrorCorrection.low,
+        boost_ecc: true
+    }) ! { assert(false) return }
+    assert(partial.version == 1)
+    assert(partial.ec == qrcode.ErrorCorrection.medium)
+
+    // min_version and max_version bounds
+    let min5 = qrcode.encode_with_options("HI", qrcode.EncodeOptions {
+        min_version: 5,
+        max_version: 10
+    }) ! { assert(false) return }
+    assert(min5.version == 5)
+
+    let capped = false
+    qrcode.encode_with_options("This payload definitely exceeds version 1 capacity", qrcode.EncodeOptions {
+        min_version: 1,
+        max_version: 1
+    }) ! {
+        assert(match E : bool { .data_too_long(_) => true default => false })
+        capped = true
+    }
+    assert(capped)
+
+    let bad_range = false
+    qrcode.encode_with_options("HI", qrcode.EncodeOptions { min_version: 5, max_version: 3 }) ! {
+        assert(match E : bool { .invalid_version(_) => true default => false })
+        bad_range = true
+    }
+    assert(bad_range)
+
+    // Explicit mask 0..7 produces exact requested mask and identical unmasked codewords
+    let ref_qr = qrcode.encode("MASK-TEST", qrcode.ErrorCorrection.medium) ! { assert(false) return }
+    let ref_cw = extract_all_codewords(ref_qr)
+    let m: u8 = 0
+    while m < 8 {
+        let qm = qrcode.encode_with_options("MASK-TEST", qrcode.EncodeOptions {
+            ec: qrcode.ErrorCorrection.medium,
+            mask: m
+        }) ! { assert(false) return }
+        assert(qm.mask == m)
+        let cw = extract_all_codewords(qm)
+        assert(cw.length == ref_cw.length)
+        each ref_cw as exp, i {
+            assert(cw[i] == exp)
+        }
+        m++
+    }
+}
+
+// ---- Reusable Encoder, early rejection, and zero-copy views ----
+
+test "Reusable Encoder matches one-shot encode and encode_reuse works across sizes" {
+    let enc = qrcode.Encoder.new()
+
+    // Encode V1 -> V40 -> V2 -> V10 -> V1 via Encoder and compare against one-shot
+    let q1 = enc.encode("HELLO WORLD", qrcode.ErrorCorrection.quartile) ! { assert(false) return }
+    let r1 = qrcode.encode("HELLO WORLD", qrcode.ErrorCorrection.quartile) ! { assert(false) return }
+    assert_qr_equal(q1, r1)
+
+    let q40 = enc.encode_version("LARGE-SCRATCH", 40, qrcode.ErrorCorrection.high) ! { assert(false) return }
+    let r40 = qrcode.encode_version("LARGE-SCRATCH", 40, qrcode.ErrorCorrection.high) ! { assert(false) return }
+    assert_qr_equal(q40, r40)
+
+    let q2 = enc.encode("https://valk-lang.dev", qrcode.ErrorCorrection.medium) ! { assert(false) return }
+    let r2 = qrcode.encode("https://valk-lang.dev", qrcode.ErrorCorrection.medium) ! { assert(false) return }
+    assert_qr_equal(q2, r2)
+
+    // Verify q1 and q40 remain independent (non-aliasing) after subsequent calls
+    assert_qr_equal(q1, r1)
+    assert_qr_equal(q40, r40)
+
+    // encode_reuse: V40 -> V1 shrinks view cleanly and matches independent result
+    let reuse40 = enc.encode_reuse("REUSE-40", qrcode.EncodeOptions {
+        ec: qrcode.ErrorCorrection.medium,
+        min_version: 40,
+        max_version: 40
+    }) ! { assert(false) return }
+    let ind40 = qrcode.encode_version("REUSE-40", 40, qrcode.ErrorCorrection.medium) ! { assert(false) return }
+    assert_qr_equal(reuse40, ind40)
+
+    let reuse1 = enc.encode_reuse("HELLO WORLD", qrcode.EncodeOptions {
+        ec: qrcode.ErrorCorrection.quartile
+    }) ! { assert(false) return }
+    assert(reuse1.version == 1)
+    assert(reuse1.modules().length == 21 * 21)
+    assert_qr_equal(reuse1, r1)
+
+    // Zero-copy modules() and row(y) views match at(x, y)
+    let mods = q2.modules()
+    assert(mods.length == q2.size * q2.size)
+    let y: uint = 0
+    while y < q2.size {
+        let row = q2.row(y)
+        assert(row.length == q2.size)
+        let x: uint = 0
+        while x < q2.size {
+            let expected = q2.at(x, y) ? 1.to(u8) : 0.to(u8)
+            assert(row[x] == expected)
+            assert(mods[y * q2.size + x] == expected)
+            x++
+        }
+        y++
+    }
+    // Out-of-bounds row returns empty slice
+    assert(q2.row(q2.size).length == 0)
+    assert(q2.row(q2.size + 100).length == 0)
+}
+
+test "Early input length rejection before scanning oversized buffers" {
+    let huge = [u8]{ '5' x 100000 }
+    let rejected_auto = false
+    qrcode.encode_bytes(huge, qrcode.ErrorCorrection.low) ! {
+        assert(match E : bool { .data_too_long(_) => true default => false })
+        rejected_auto = true
+    }
+    assert(rejected_auto)
+
+    let rejected_v1 = false
+    qrcode.encode_version(huge, 1, qrcode.ErrorCorrection.high) ! {
+        assert(match E : bool { .data_too_long(_) => true default => false })
+        rejected_v1 = true
+    }
+    assert(rejected_v1)
+
+    let rejected_opt = false
+    qrcode.encode_optimal(huge, qrcode.ErrorCorrection.low) ! {
+        assert(match E : bool { .data_too_long(_) => true default => false })
+        rejected_opt = true
+    }
+    assert(rejected_opt)
+}

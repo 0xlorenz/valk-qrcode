@@ -18,3 +18,53 @@
         return this.message
     }
 }
+
+/// Thrown when a QR code cannot be rendered with the requested options or destination buffer.
+///
+/// - `dimensions_too_large(message)`: scale, quiet zone, or image dimensions overflow or exceed
+///   safe rendering limits.
+/// - `invalid_channels(message)`: requested pixel channel count is not `1`, `3`, or `4`.
+/// - `buffer_too_small(message)`: caller-supplied output buffer is smaller than required.
+/// - `io_error(message)`: writing rendered output to an `io.Writer` failed.
++ union RenderError {
+    dimensions_too_large(String)
+    invalid_channels(String)
+    buffer_too_small(String)
+    io_error(String)
+
+    + get message: String {
+        return match this : String {
+            .dimensions_too_large(msg) => msg
+            .invalid_channels(msg) => msg
+            .buffer_too_small(msg) => msg
+            .io_error(msg) => msg
+        }
+    }
+
+    + fn to_string() String $auto {
+        return this.message
+    }
+}
+
+/// Thrown when constructing a QR code `Segment` with invalid content.
+///
+/// - `invalid_numeric(message)`: byte outside ASCII `'0'..'9'` in a numeric segment.
+/// - `invalid_alphanumeric(message)`: byte outside the QR alphanumeric charset in an alphanumeric segment.
+/// - `invalid_eci(message)`: ECI assignment number is outside `0..999999`.
++ union SegmentError {
+    invalid_numeric(String)
+    invalid_alphanumeric(String)
+    invalid_eci(String)
+
+    + get message: String {
+        return match this : String {
+            .invalid_numeric(msg) => msg
+            .invalid_alphanumeric(msg) => msg
+            .invalid_eci(msg) => msg
+        }
+    }
+
+    + fn to_string() String $auto {
+        return this.message
+    }
+}

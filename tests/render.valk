@@ -1,5 +1,28 @@
 use qrcode
 use valk.compress
+use valk.io
+
+class ChunkedWriter is io.Writer {
+    buf: ByteBuffer
+    max_chunk: uint
+
+    static fn new(max_chunk: uint) SELF {
+        return SELF { buf: ByteBuffer.new(256), max_chunk: max_chunk }
+    }
+
+    + fn write(data: local &[u8]) uint !io.IoError {
+        let take = data.length < this.max_chunk ? data.length : this.max_chunk
+        this.buf.write(data.view(0, take))
+        return take
+    }
+}
+
+class FailingWriter is io.Writer {
+    + fn write(data: local &[u8]) uint !io.IoError {
+        if data.length >= 0 : throw .write
+        return 0
+    }
+}
 
 fn read_u32_be(data: local &[u8], at: uint) u32 {
     return (data[at].to(u32) << 24) |
@@ -165,4 +188,327 @@ test "PNG renderer produces valid 1-bit PNG with verified CRCs and pixels" {
         }
         py++
     }
+}
+
+test "Terminal odd-row bottom inversion fix (quiet_zone 0 and 2)" {
+    let qr = qrcode.encode("HELLO WORLD", qrcode.ErrorCorrection.quartile) ! { assert(false) return }
+
+    // With quiet_zone: 2, invert: true -> 25 rows total (odd):
+    // First line = rows 0 & 1 (both light -> inverted to both bright -> all █)
+    // Last line = row 24 (light -> inverted to bright) + row 25 (OOB -> MUST stay false, NOT inverted!)
+    // So last line must be all ▀ (upper half-block), symmetric 2-module top and bottom quiet zones!
+    let term2 = qr.to_terminal(qrcode.TerminalOptions { quiet_zone: 2, invert: true })
+    let lines2 = term2.split("\n")
+    assert(lines2.length == 14) // 13 lines + trailing empty
+    assert(lines2[0] == "█████████████████████████")
+    assert(lines2[12] == "▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀")
+
+    // With quiet_zone: 0, invert: true -> 21 rows total (odd):
+    // Last line (row 20 + OOB) must NEVER contain █ or ▄ (bottom half must remain empty!)
+    let term0 = qr.to_terminal(qrcode.TerminalOptions { quiet_zone: 0, invert: true })
+    let lines0 = term0.split("\n")
+    assert(lines0.length == 12) // 11 lines + trailing empty
+    let last_line = lines0[10]
+    assert(!last_line.contains("█"))
+    assert(!last_line.contains("▄"))
+    // Bottom-left finder pattern row 20 has 7 dark modules (inverted to light -> space),
+    // followed by light separator module at x=7 (inverted to bright -> ▀).
+    assert(last_line.starts_with("       ▀"))
+}
+
+test "SVG XML attribute escaping and zero scale/quiet_zone edge cases" {
+    let qr = qrcode.encode("ESC") ! { assert(false) return }
+    let svg = qr.to_svg(qrcode.SvgOptions {
+        module_size: 0,
+        quiet_zone: 0,
+        dark: "red\" onmouseover=\"x&<y>",
+        light: "a&b<c>d\"e"
+    })
+    assert(svg.contains("viewBox=\"0 0 21 21\" width=\"21\" height=\"21\""))
+    assert(svg.contains("fill=\"a&amp;b&lt;c&gt;d&quot;e\""))
+    assert(svg.contains("fill=\"red&quot; onmouseover=&quot;x&amp;&lt;y&gt;\""))
+    assert(!svg.contains("onmouseover=\"x"))
+}
+
+test "Custom color and transparent PNG rendering (1-bit indexed PLTE + tRNS)" {
+    let qr = qrcode.encode("COLOR-PNG") ! { assert(false) return }
+
+    // 1. Custom opaque RGB colors -> color type 3, 6-byte PLTE, no tRNS
+    let colored = qr.to_png_with(qrcode.PngOptions {
+        scale: 2,
+        quiet_zone: 1,
+        dark: qrcode.Color.rgb(10, 20, 30),
+        light: qrcode.Color.rgb(240, 245, 250)
+    }) ! { assert(false) return }
+
+    let pos: uint = 8
+    let seen_plte = false
+    let seen_trns = false
+    let color_type: u8 = 255
+    while pos < colored.bytes {
+        let len = read_u32_be(colored, pos).to(uint)
+        let kind = colored.range(pos + 4, 4)
+        let body = colored.range(pos + 8, len)
+        let crc = read_u32_be(colored, pos + 8 + len)
+        assert(crc == compress.crc32(body, compress.crc32(kind)))
+        if kind == "IHDR" {
+            color_type = body.get(9)
+        } else if kind == "PLTE" {
+            assert(len == 6)
+            assert(body.get(0) == 10 && body.get(1) == 20 && body.get(2) == 30)
+            assert(body.get(3) == 240 && body.get(4) == 245 && body.get(5) == 250)
+            seen_plte = true
+        } else if kind == "tRNS" {
+            seen_trns = true
+        }
+        pos += 12 + len
+    }
+    assert(color_type == 3)
+    assert(seen_plte)
+    assert(!seen_trns)
+
+    // 2. Transparent background -> color type 3, PLTE + 2-byte tRNS [255, 0]
+    let transp = qr.to_png_with(qrcode.PngOptions {
+        scale: 1,
+        quiet_zone: 0,
+        dark: qrcode.Color.rgb(1, 2, 3),
+        light: qrcode.Color.transparent()
+    }) ! { assert(false) return }
+
+    pos = 8
+    let trns_len: uint = 0
+    let trns0: u8 = 0
+    let trns1: u8 = 255
+    while pos < transp.bytes {
+        let len = read_u32_be(transp, pos).to(uint)
+        let kind = transp.range(pos + 4, 4)
+        let body = transp.range(pos + 8, len)
+        let crc = read_u32_be(transp, pos + 8 + len)
+        assert(crc == compress.crc32(body, compress.crc32(kind)))
+        if kind == "tRNS" {
+            trns_len = len
+            trns0 = body.get(0)
+            trns1 = body.get(1)
+        }
+        pos += 12 + len
+    }
+    assert(trns_len == 2)
+    assert(trns0 == 255 && trns1 == 0)
+
+    // 3. Semi-transparent dark on opaque white -> color type 3, PLTE + 1-byte tRNS [128]
+    let semi = qr.to_png_with(qrcode.PngOptions {
+        scale: 1,
+        quiet_zone: 0,
+        dark: qrcode.Color.rgba(0, 0, 0, 128),
+        light: qrcode.Color.white()
+    }) ! { assert(false) return }
+    pos = 8
+    trns_len = 0
+    trns0 = 0
+    while pos < semi.bytes {
+        let len = read_u32_be(semi, pos).to(uint)
+        let kind = semi.range(pos + 4, 4)
+        let body = semi.range(pos + 8, len)
+        if kind == "tRNS" {
+            trns_len = len
+            trns0 = body.get(0)
+        }
+        pos += 12 + len
+    }
+    assert(trns_len == 1)
+    assert(trns0 == 128)
+}
+
+test "Custom PixelOptions and zero-allocation to_pixels_in / to_pixels_with_in" {
+    let qr = qrcode.encode("PX-OPT") ! { assert(false) return }
+    let dim = qr.checked_image_size(1, 1) ! { assert(false) return }
+    let need = qr.pixel_buffer_size(1, 1, 4) ! { assert(false) return }
+    assert(need == dim * dim * 4)
+
+    let opts = qrcode.PixelOptions {
+        scale: 1,
+        quiet_zone: 1,
+        channels: 4,
+        dark: qrcode.Color.rgba(11, 22, 33, 255),
+        light: qrcode.Color.rgba(200, 210, 220, 0)
+    }
+
+    let alloc_px = qr.to_pixels_with(opts) ! { assert(false) return }
+    assert(alloc_px.length == need)
+    // Quiet zone pixel (0, 0) has light RGBA
+    assert(alloc_px[0] == 200 && alloc_px[1] == 210 && alloc_px[2] == 220 && alloc_px[3] == 0)
+    // Finder top-left module at (1, 1) has dark RGBA
+    let f = (1 * dim + 1) * 4
+    assert(alloc_px[f] == 11 && alloc_px[f + 1] == 22 && alloc_px[f + 2] == 33 && alloc_px[f + 3] == 255)
+
+    // Zero-alloc into caller-owned buffer (slightly oversized)
+    let buf = [u8]{ 0 x (need + 16) }
+    let written = qr.to_pixels_with_in(buf, opts) ! { assert(false) return }
+    assert(written == need)
+    let i: uint = 0
+    while i < need {
+        assert(buf[i] == alloc_px[i])
+        i++
+    }
+
+    // Default to_pixels_in (grayscale) matches to_pixels
+    let gray_need = qr.pixel_buffer_size(2, 1, 1) ! { assert(false) return }
+    let gray_buf = [u8]{ 0 x gray_need }
+    let gw = qr.to_pixels_in(gray_buf, 2, 1, 1) ! { assert(false) return }
+    assert(gw == gray_need)
+    let gray_ref = qr.to_pixels(2, 1, 1)
+    i = 0
+    while i < gray_need {
+        assert(gray_buf[i] == gray_ref[i])
+        i++
+    }
+
+    // Buffer too small throws RenderError.buffer_too_small
+    let small = [u8]{ 0 x (need - 1) }
+    let got_too_small = false
+    qr.to_pixels_with_in(small, opts) ! {
+        assert(match E : bool { .buffer_too_small(_) => true default => false })
+        assert(E.to_string() == E.message)
+        got_too_small = true
+    }
+    assert(got_too_small)
+}
+
+test "Buffer-reusing write_* and streaming io.Writer write_*_into" {
+    let qr = qrcode.encode("STREAMING") ! { assert(false) return }
+
+    // Reusable ByteBuffer with prefix preserved and exact delta returned
+    let buf = ByteBuffer.new(64)
+    buf.write("PREFIX:")
+    let svg_n = qr.write_svg(buf) ! { assert(false) return }
+    let svg_ref = qr.to_svg()
+    assert(svg_n == svg_ref.bytes)
+    assert(buf.range(7, svg_n) == svg_ref)
+
+    buf.clear()
+    let png_n = qr.write_png(buf) ! { assert(false) return }
+    let png_ref = qr.to_png()
+    assert(png_n == png_ref.bytes)
+    assert(buf.to_string() == png_ref)
+
+    buf.clear()
+    let term_n = qr.write_terminal(buf) ! { assert(false) return }
+    let term_ref = qr.to_terminal()
+    assert(term_n == term_ref.bytes)
+    assert(buf.to_string() == term_ref)
+
+    buf.clear()
+    let ascii_n = qr.write_ascii(buf) ! { assert(false) return }
+    let ascii_ref = qr.to_ascii()
+    assert(ascii_n == ascii_ref.bytes)
+    assert(buf.to_string() == ascii_ref)
+
+    // Streaming to a short-write chunking io.Writer (max 7 bytes per write)
+    let w_svg = ChunkedWriter.new(7)
+    let wn_svg = qr.write_svg_into(w_svg) ! { assert(false) return }
+    assert(wn_svg == svg_ref.bytes)
+    assert(w_svg.buf.to_string() == svg_ref)
+
+    let w_png = ChunkedWriter.new(11)
+    let wn_png = qr.write_png_into(w_png) ! { assert(false) return }
+    assert(wn_png == png_ref.bytes)
+    assert(w_png.buf.to_string() == png_ref)
+
+    let w_term = ChunkedWriter.new(5)
+    let wn_term = qr.write_terminal_into(w_term) ! { assert(false) return }
+    assert(wn_term == term_ref.bytes)
+    assert(w_term.buf.to_string() == term_ref)
+
+    let w_ascii = ChunkedWriter.new(9)
+    let wn_ascii = qr.write_ascii_into(w_ascii) ! { assert(false) return }
+    assert(wn_ascii == ascii_ref.bytes)
+    assert(w_ascii.buf.to_string() == ascii_ref)
+
+    // Failing io.Writer throws RenderError.io_error
+    let fail = FailingWriter{}
+    let got_io_err = false
+    qr.write_svg_into(fail) ! {
+        assert(match E : bool { .io_error(_) => true default => false })
+        assert(E.to_string() == E.message)
+        got_io_err = true
+    }
+    assert(got_io_err)
+}
+
+test "Renderer checked arithmetic, DoS dimension limits, and channel validation" {
+    let qr = qrcode.encode("LIMITS") ! { assert(false) return }
+
+    // Overflowing quiet_zone / scale in checked_image_size
+    let err_qz_ov = false
+    qr.checked_image_size(1, uint.$max) ! {
+        assert(match E : bool { .dimensions_too_large(_) => true default => false })
+        assert(E.to_string() == E.message)
+        err_qz_ov = true
+    }
+    assert(err_qz_ov)
+
+    let err_sc_ov = false
+    qr.checked_image_size(uint.$max, 4) ! {
+        assert(match E : bool { .dimensions_too_large(_) => true default => false })
+        err_sc_ov = true
+    }
+    assert(err_sc_ov)
+
+    // Exceeding MAX_IMAGE_DIMENSION (16384)
+    let err_dim = false
+    qr.checked_image_size(1000, 4) ! {
+        assert(match E : bool { .dimensions_too_large(_) => true default => false })
+        err_dim = true
+    }
+    assert(err_dim)
+
+    // Invalid channels (0, 2, 5) rejected with RenderError.invalid_channels
+    let bad_chs = Array[u8]{ 0, 2, 5 }
+    each bad_chs as ch {
+        let got = false
+        qr.pixel_buffer_size(1, 1, ch) ! {
+            assert(match E : bool { .invalid_channels(_) => true default => false })
+            assert(E.to_string() == E.message)
+            got = true
+        }
+        assert(got)
+    }
+
+    // Exceeding MAX_PIXEL_BUFFER_BYTES (16384x16384 RGBA = 1 GiB > 256 MiB, though dim <= 16384)
+    let err_bytes = false
+    qr.pixel_buffer_size(500, 4, 4) ! {
+        assert(match E : bool { .dimensions_too_large(_) => true default => false })
+        err_bytes = true
+    }
+    assert(err_bytes)
+
+    // Oversized SVG, PNG, Terminal, ASCII rejected cleanly
+    let buf = ByteBuffer.new(32)
+    let err_svg = false
+    qr.write_svg(buf, qrcode.SvgOptions { module_size: uint.$max, quiet_zone: 4 }) ! {
+        assert(match E : bool { .dimensions_too_large(_) => true default => false })
+        err_svg = true
+    }
+    assert(err_svg)
+
+    let err_png = false
+    qr.write_png(buf, qrcode.PngOptions { scale: 1000, quiet_zone: 4 }) ! {
+        assert(match E : bool { .dimensions_too_large(_) => true default => false })
+        err_png = true
+    }
+    assert(err_png)
+
+    let err_term = false
+    qr.write_terminal(buf, qrcode.TerminalOptions { quiet_zone: 3000 }) ! {
+        assert(match E : bool { .dimensions_too_large(_) => true default => false })
+        err_term = true
+    }
+    assert(err_term)
+
+    let err_ascii = false
+    qr.write_ascii(buf, 3000, "##", "  ") ! {
+        assert(match E : bool { .dimensions_too_large(_) => true default => false })
+        err_ascii = true
+    }
+    assert(err_ascii)
 }

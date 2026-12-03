@@ -1,3 +1,25 @@
+/// Options controlling QR code encoding.
++ class EncodeOptions {
+    /// Minimum error correction level (default: `ErrorCorrection.medium`).
+    + ec: ErrorCorrection (ErrorCorrection.medium)
+    /// Automatically upgrade error correction (`L -> M -> Q -> H`) when the payload
+    /// still fits in the chosen QR version.
+    + boost_ecc: bool (false)
+    /// Minimum QR version to select (`1..40`).
+    + min_version: uint (1)
+    /// Maximum QR version to select (`1..40`).
+    + max_version: uint (40)
+    /// Optional explicit mask pattern (`0..7`). When `null`, evaluates all 8 masks and
+    /// selects the one with the lowest ISO penalty score; setting an explicit mask skips
+    /// the 8-mask evaluation pass. Panics if greater than `7`.
+    + mask: ?u8 (null)
+    /// Use O(n) dynamic programming to split mixed inputs into bit-optimal Numeric,
+    /// Alphanumeric, and Byte segments instead of a single mode.
+    + optimize_segments: bool (false)
+    /// Prepend an ECI 26 (UTF-8) assignment header before the payload.
+    + eci_utf8: bool (false)
+}
+
 /// Encodes UTF-8 `text` into a QR code at error correction level `ec`.
 ///
 /// Automatically picks the most compact encoding mode (numeric, alphanumeric, or byte)
@@ -11,9 +33,8 @@
 /// Automatically picks the most compact encoding mode (numeric, alphanumeric, or byte)
 /// and the smallest QR version (1..40) that fits the input.
 + fn encode_bytes(data: local &[u8], ec: ErrorCorrection (ErrorCorrection.medium)) QrCode !Error {
-    let mode = select_mode(data)
-    let version = select_version(data, mode, ec) !>
-    return encode_with(data, mode, version, ec)
+    let enc = Encoder.new()
+    return enc.encode_bytes(data, ec) !>
 }
 
 /// Encodes raw bytes `data` into a QR code of an explicit `version` (1..40) at error
@@ -22,22 +43,376 @@
 /// Throws `invalid_version` when `version` is outside `1..40` and `data_too_long` when
 /// `data` does not fit in that version.
 + fn encode_version(data: local &[u8], version: uint, ec: ErrorCorrection (ErrorCorrection.medium)) QrCode !Error {
-    if version < 1 || version > 40 {
-        throw .invalid_version("QR code version must be between 1 and 40")
-    }
-    let mode = select_mode(data)
-    let needed = required_bits(data.length, mode, version)
-    let capacity = data_codewords(version, ec) * 8
-    if needed > capacity {
-        throw .data_too_long("Data does not fit in QR version " + version + " at the requested error correction level")
-    }
-    return encode_with(data, mode, version, ec)
+    let enc = Encoder.new()
+    return enc.encode_version(data, version, ec) !>
 }
 
-fn encode_with(data: local &[u8], mode: Mode, version: uint, ec: ErrorCorrection) QrCode {
-    let data_cw = encode_data_codewords(data, mode, version, ec)
-    let all_cw = add_ecc_and_interleave(data_cw, version, ec)
-    return build_matrix(all_cw, version, ec, mode)
+/// Encodes raw bytes `data` with full control over version bounds, error correction boosting,
+/// optimal mixed-mode segmentation, ECI UTF-8 header, and explicit mask selection.
++ fn encode_with_options(data: local &[u8], options: EncodeOptions (EncodeOptions{})) QrCode !Error {
+    let enc = Encoder.new()
+    return enc.encode_with_options(data, options) !>
+}
+
+/// Encodes raw bytes `data` using exact O(n) dynamic-programming mixed-mode segmentation
+/// (switching between Numeric, Alphanumeric, and Byte segments to minimize symbol size).
++ fn encode_optimal(data: local &[u8], ec: ErrorCorrection (ErrorCorrection.medium)) QrCode !Error {
+    let enc = Encoder.new()
+    return enc.encode_with_options(data, EncodeOptions { ec: ec, optimize_segments: true }) !>
+}
+
+/// Encodes an explicit list of validated `Segment` values (Numeric, Alphanumeric, Byte, and/or ECI)
+/// into the smallest fitting QR version at error correction level `ec`.
++ fn encode_segments(segments: local &[Segment], ec: ErrorCorrection (ErrorCorrection.medium)) QrCode !Error {
+    let enc = Encoder.new()
+    return enc.encode_segments(segments, ec) !>
+}
+
+/// Encodes an explicit list of validated `Segment` values using `options` (`ec`, `boost_ecc`,
+/// `min_version`, `max_version`, and optional explicit `mask`).
++ fn encode_segments_with_options(segments: local &[Segment], options: EncodeOptions (EncodeOptions{})) QrCode !Error {
+    let enc = Encoder.new()
+    return enc.encode_segments_with_options(segments, options) !>
+}
+
+/// Reusable QR code encoder holding scratch buffers for low- and zero-allocation batch encoding.
+///
+/// All internal codeword, Reed-Solomon, function-pattern, and DP segmentation buffers are grown
+/// lazily and reused across calls. Standard `encode*` methods allocate only the returned `QrCode`'s
+/// module buffer (independent per call). `encode_reuse` and `encode_segments_reuse` additionally
+/// reuse the module buffer for zero heap allocations after warmup.
++ class Encoder {
+    data_cw: mut &[u8]
+    all_cw: mut &[u8]
+    rs_gen: mut &[u8]
+    rs_rem: mut &[u8]
+    is_func: mut &[u8]
+    reuse_modules: mut &[u8]
+    dp_bt: mut &[u8]
+    dp_spans: Array[SegmentSpan]
+
+    /// Creates a new reusable encoder workspace.
+    + static fn new() SELF {
+        return SELF {
+            data_cw: [u8]{ 0 x 0 },
+            all_cw: [u8]{ 0 x 0 },
+            rs_gen: [u8]{ 0 x MAX_QR_EC_DEGREE },
+            rs_rem: [u8]{ 0 x MAX_QR_EC_DEGREE },
+            is_func: [u8]{ 0 x 0 },
+            reuse_modules: [u8]{ 0 x 0 },
+            dp_bt: [u8]{ 0 x 0 },
+            dp_spans: Array[SegmentSpan]{}
+        }
+    }
+
+    /// Encodes UTF-8 `text` reusing this encoder's scratch buffers.
+    + fn encode(text: String, ec: ErrorCorrection (ErrorCorrection.medium)) QrCode !Error {
+        return this.encode_bytes(text, ec) !>
+    }
+
+    /// Encodes raw bytes `data` reusing this encoder's scratch buffers.
+    + fn encode_bytes(data: local &[u8], ec: ErrorCorrection (ErrorCorrection.medium)) QrCode !Error {
+        return this.encode_data_internal(data, EncodeOptions { ec: ec }, false) !>
+    }
+
+    /// Encodes raw bytes `data` into an explicit `version` (`1..40`) reusing scratch buffers.
+    + fn encode_version(data: local &[u8], version: uint, ec: ErrorCorrection (ErrorCorrection.medium)) QrCode !Error {
+        if version < 1 || version > 40 {
+            throw .invalid_version("QR code version must be between 1 and 40")
+        }
+        return this.encode_data_internal(data, EncodeOptions {
+            ec: ec,
+            min_version: version,
+            max_version: version
+        }, false) !>
+    }
+
+    /// Encodes raw bytes `data` with `options`, reusing scratch buffers.
+    + fn encode_with_options(data: local &[u8], options: EncodeOptions (EncodeOptions{})) QrCode !Error {
+        return this.encode_data_internal(data, options, false) !>
+    }
+
+    /// Encodes raw bytes `data` using DP mixed-mode optimization, reusing scratch buffers.
+    + fn encode_optimal(data: local &[u8], ec: ErrorCorrection (ErrorCorrection.medium)) QrCode !Error {
+        return this.encode_data_internal(data, EncodeOptions { ec: ec, optimize_segments: true }, false) !>
+    }
+
+    /// Encodes explicit `segments` at error correction level `ec`, reusing scratch buffers.
+    + fn encode_segments(segments: local &[Segment], ec: ErrorCorrection (ErrorCorrection.medium)) QrCode !Error {
+        return this.encode_segments_internal(segments, EncodeOptions { ec: ec }, false) !>
+    }
+
+    /// Encodes explicit `segments` with `options`, reusing scratch buffers.
+    + fn encode_segments_with_options(segments: local &[Segment], options: EncodeOptions (EncodeOptions{})) QrCode !Error {
+        return this.encode_segments_internal(segments, options, false) !>
+    }
+
+    /// Encodes raw bytes `data` with `options` reusing the encoder's internal module buffer
+    /// (zero heap allocations after warmup).
+    ///
+    /// The returned `QrCode` borrows this encoder's internal module storage and remains valid
+    /// until the next `encode_reuse` or `encode_segments_reuse` call on the same `Encoder`.
+    + fn encode_reuse(data: local &[u8], options: EncodeOptions (EncodeOptions{})) QrCode !Error {
+        return this.encode_data_internal(data, options, true) !>
+    }
+
+    /// Encodes explicit `segments` with `options` reusing the encoder's internal module buffer
+    /// (zero heap allocations after warmup).
+    ///
+    /// The returned `QrCode` borrows this encoder's internal module storage and remains valid
+    /// until the next `encode_reuse` or `encode_segments_reuse` call on the same `Encoder`.
+    + fn encode_segments_reuse(segments: local &[Segment], options: EncodeOptions (EncodeOptions{})) QrCode !Error {
+        return this.encode_segments_internal(segments, options, true) !>
+    }
+
+    fn ensure_encode_buffers(version: uint, ec: ErrorCorrection, reuse_mod: bool) mut &[u8] {
+        let cap_cw = data_codewords(version, ec)
+        if this.data_cw.length < cap_cw : this.data_cw = [u8]{ 0 x cap_cw }
+        let tot_cw = total_codewords(version)
+        if this.all_cw.length < tot_cw : this.all_cw = [u8]{ 0 x tot_cw }
+        let size = 17 + 4 * version
+        let mod_len = size * size
+        if this.is_func.length < mod_len : this.is_func = [u8]{ 0 x mod_len }
+        if reuse_mod {
+            if this.reuse_modules.length < mod_len : this.reuse_modules = [u8]{ 0 x mod_len }
+            return this.reuse_modules
+        }
+        return [u8]{ 0 x mod_len }
+    }
+
+    fn ensure_dp_buffer(data_len: uint) {
+        let need = data_len * 6
+        if this.dp_bt.length < need : this.dp_bt = [u8]{ 0 x need }
+    }
+
+    fn encode_data_internal(data: local &[u8], options: EncodeOptions, reuse_mod: bool) QrCode !Error {
+        validate_encode_options(options) !>
+
+        // Immediate O(1) bound check before scanning untrusted input
+        let max_cap = max_numeric_capacity(options.max_version, options.ec)
+        if data.length > max_cap {
+            throw .data_too_long("Data exceeds maximum QR code capacity")
+        }
+
+        if options.optimize_segments && data.length > 0 {
+            return this.encode_optimal_internal(data, options, reuse_mod) !>
+        }
+
+        let mode = select_mode(data)
+        let eci_bits: uint = options.eci_utf8 ? eci_bit_length(ECI_UTF8) : 0
+        let version: uint = 0
+        let needed: uint = 0
+        let v = options.min_version
+        while v <= options.max_version {
+            let req = eci_bits + required_bits(data.length, mode, v)
+            let cap = data_codewords(v, options.ec) * 8
+            if req <= cap {
+                version = v
+                needed = req
+                break
+            }
+            v++
+        }
+        if version == 0 {
+            if options.min_version == options.max_version {
+                throw .data_too_long("Data does not fit in QR version " + options.min_version + " at the requested error correction level")
+            }
+            throw .data_too_long("Data exceeds maximum QR code capacity")
+        }
+
+        let ec = options.boost_ecc ? boost_error_correction(version, options.ec, needed) : options.ec
+        let modules = this.ensure_encode_buffers(version, ec, reuse_mod)
+        let cap_cw = data_codewords(version, ec)
+        let tot_cw = total_codewords(version)
+
+        let bit_len: uint = 0
+        zero_bytes(this.data_cw, cap_cw)
+        if options.eci_utf8 {
+            bit_len = write_eci_segment(this.data_cw, bit_len, ECI_UTF8)
+        }
+        bit_len = write_mode_segment(this.data_cw, bit_len, data, mode, version)
+        finish_data_codewords(this.data_cw, bit_len, cap_cw)
+
+        add_ecc_and_interleave_into(
+            this.data_cw.view(0, cap_cw),
+            version,
+            ec,
+            this.all_cw,
+            this.rs_gen,
+            this.rs_rem
+        )
+        return build_matrix_into(
+            this.all_cw.view(0, tot_cw),
+            version,
+            ec,
+            mode,
+            options.mask,
+            modules,
+            this.is_func
+        )
+    }
+
+    fn encode_optimal_internal(data: local &[u8], options: EncodeOptions, reuse_mod: bool) QrCode !Error {
+        this.ensure_dp_buffer(data.length)
+        let group_starts: [uint x 3] = { 1, 10, 27 }
+        let group_ends: [uint x 3] = { 9, 26, 40 }
+
+        let version: uint = 0
+        let needed: uint = 0
+        let g: uint = 0
+        while g < 3 {
+            let gs = group_starts[g]
+            let ge = group_ends[g]
+            let lo = options.min_version > gs ? options.min_version : gs
+            let hi = options.max_version < ge ? options.max_version : ge
+            if lo <= hi {
+                dp_optimize_spans(data, lo, this.dp_bt, this.dp_spans)
+                let req = spans_required_bits(this.dp_spans, lo, options.eci_utf8)
+                if isset(req) {
+                    let v = lo
+                    while v <= hi {
+                        if req <= data_codewords(v, options.ec) * 8 {
+                            version = v
+                            needed = req
+                            break
+                        }
+                        v++
+                    }
+                    if version != 0 : break
+                }
+            }
+            g++
+        }
+
+        if version == 0 {
+            throw .data_too_long("Data exceeds maximum QR code capacity")
+        }
+
+        let ec = options.boost_ecc ? boost_error_correction(version, options.ec, needed) : options.ec
+        let mode = dominant_mode_from_spans(this.dp_spans)
+        let modules = this.ensure_encode_buffers(version, ec, reuse_mod)
+        let cap_cw = data_codewords(version, ec)
+        let tot_cw = total_codewords(version)
+
+        let bit_len: uint = 0
+        zero_bytes(this.data_cw, cap_cw)
+        if options.eci_utf8 {
+            bit_len = write_eci_segment(this.data_cw, bit_len, ECI_UTF8)
+        }
+        let i: uint = 0
+        while i < this.dp_spans.length {
+            let sp = this.dp_spans[i]
+            let slice = data.view(sp.start, sp.length)
+            bit_len = write_mode_segment(this.data_cw, bit_len, slice, segment_kind_to_mode(sp.kind), version)
+            i++
+        }
+        finish_data_codewords(this.data_cw, bit_len, cap_cw)
+
+        add_ecc_and_interleave_into(
+            this.data_cw.view(0, cap_cw),
+            version,
+            ec,
+            this.all_cw,
+            this.rs_gen,
+            this.rs_rem
+        )
+        return build_matrix_into(
+            this.all_cw.view(0, tot_cw),
+            version,
+            ec,
+            mode,
+            options.mask,
+            modules,
+            this.is_func
+        )
+    }
+
+    fn encode_segments_internal(segments: local &[Segment], options: EncodeOptions, reuse_mod: bool) QrCode !Error {
+        validate_encode_options(options) !>
+
+        let version: uint = 0
+        let needed: uint = 0
+        let v = options.min_version
+        while v <= options.max_version {
+            let req = segments_required_bits(segments, v)
+            if isset(req) {
+                if req <= data_codewords(v, options.ec) * 8 {
+                    version = v
+                    needed = req
+                    break
+                }
+            }
+            v++
+        }
+
+        if version == 0 {
+            if options.min_version == options.max_version {
+                throw .data_too_long("Segments do not fit in QR version " + options.min_version + " at the requested error correction level")
+            }
+            throw .data_too_long("Segments exceed maximum QR code capacity")
+        }
+
+        let ec = options.boost_ecc ? boost_error_correction(version, options.ec, needed) : options.ec
+        let mode = dominant_mode_from_segments(segments)
+        let modules = this.ensure_encode_buffers(version, ec, reuse_mod)
+        let cap_cw = data_codewords(version, ec)
+        let tot_cw = total_codewords(version)
+
+        let bit_len: uint = 0
+        zero_bytes(this.data_cw, cap_cw)
+        let i: uint = 0
+        while i < segments.length {
+            let seg = segments[i]
+            if seg.kind == SegmentKind.eci {
+                bit_len = write_eci_segment(this.data_cw, bit_len, seg.eci_value)
+            } else {
+                bit_len = write_mode_segment(this.data_cw, bit_len, seg._data, segment_kind_to_mode(seg.kind), version)
+            }
+            i++
+        }
+        finish_data_codewords(this.data_cw, bit_len, cap_cw)
+
+        add_ecc_and_interleave_into(
+            this.data_cw.view(0, cap_cw),
+            version,
+            ec,
+            this.all_cw,
+            this.rs_gen,
+            this.rs_rem
+        )
+        return build_matrix_into(
+            this.all_cw.view(0, tot_cw),
+            version,
+            ec,
+            mode,
+            options.mask,
+            modules,
+            this.is_func
+        )
+    }
+}
+
+fn validate_encode_options(options: EncodeOptions) void !Error {
+    if options.min_version < 1 || options.min_version > 40 || options.max_version < 1 || options.max_version > 40 || options.min_version > options.max_version {
+        throw .invalid_version("QR code version bounds must satisfy 1 <= min_version <= max_version <= 40")
+    }
+    let m = options.mask
+    if isset(m) {
+        if m > 7 : panic("QR code mask must be between 0 and 7")
+    }
+}
+
+fn boost_error_correction(version: uint, ec: ErrorCorrection, needed_bits: uint) ErrorCorrection {
+    let best = ec
+    let idx = ec_index(ec) + 1
+    while idx < 4 {
+        let candidate = ec_from_index(idx)
+        if needed_bits <= data_codewords(version, candidate) * 8 {
+            best = candidate
+        }
+        idx++
+    }
+    return best
 }
 
 fn select_mode(data: local &[u8]) Mode {
@@ -76,165 +451,160 @@ fn required_bits(length: uint, mode: Mode, version: uint) uint {
     return 4 + char_count_bits(mode, version) + payload_bits(length, mode)
 }
 
-fn select_version(data: local &[u8], mode: Mode, ec: ErrorCorrection) uint !Error {
-    let version: uint = 1
-    while version <= 40 {
-        let needed = required_bits(data.length, mode, version)
-        let capacity = data_codewords(version, ec) * 8
-        if needed <= capacity : return version
-        version++
+fn zero_bytes(buf: local mut &[u8], count: uint) {
+    let i: uint = 0
+    while i < count {
+        buf[i] = 0
+        i++
     }
-    throw .data_too_long("Data exceeds maximum QR code capacity")
 }
 
-class BitBuffer {
-    bytes: Array[u8]
-    bit_length: uint
-
-    static fn new() SELF {
-        return SELF { bytes: Array[u8]{}, bit_length: 0 }
-    }
-
-    fn append_bits(value: uint, count: uint) {
-        let i = count
-        while i > 0 {
-            i--
-            if (this.bit_length & 7) == 0 : this.bytes.append(0)
-            let bit = ((value >> i) & 1).to(u8)
-            if bit != 0 {
-                let idx = this.bit_length >> 3
-                let shift = (7 - (this.bit_length & 7)).to(u8)
-                this.bytes[idx] = this.bytes[idx] | (1.to(u8) << shift)
-            }
-            this.bit_length++
+// Writes `count` least-significant bits of `value` (MSB first) directly into zeroed `buf`.
+fn write_bits(buf: local mut &[u8], bit_len: uint, value: uint, count: uint) uint {
+    let pos = bit_len
+    let i = count
+    while i > 0 {
+        i--
+        if ((value >> i) & 1) != 0 {
+            let idx = pos >> 3
+            let shift = (7 - (pos & 7)).to(u8)
+            buf[idx] = buf[idx] | (1.to(u8) << shift)
         }
+        pos++
     }
+    return pos
 }
 
-fn encode_data_codewords(data: local &[u8], mode: Mode, version: uint, ec: ErrorCorrection) mut &[u8] {
-    let bb = BitBuffer.new()
-    bb.append_bits(mode_indicator(mode), 4)
-    bb.append_bits(data.length, char_count_bits(mode, version))
+// Fast path for writing an 8-bit byte at arbitrary bit offset into zeroed `buf`.
+fn write_byte_bits(buf: local mut &[u8], bit_len: uint, b: u8) uint {
+    let idx = bit_len >> 3
+    let rem = bit_len & 7
+    if rem == 0 {
+        buf[idx] = b
+    } else {
+        let r = rem.to(u8)
+        buf[idx] = buf[idx] | (b >> r)
+        buf[idx + 1] = buf[idx + 1] | (b << (8 - r))
+    }
+    return bit_len + 8
+}
+
+fn write_eci_segment(buf: local mut &[u8], bit_len: uint, assignment: u32) uint {
+    let pos = write_bits(buf, bit_len, 7, 4) // ECI mode indicator 0111
+    if assignment <= 127 {
+        return write_bits(buf, pos, assignment.to(uint), 8)
+    }
+    if assignment <= 16383 {
+        return write_bits(buf, pos, (0x8000 | assignment).to(uint), 16)
+    }
+    return write_bits(buf, pos, (0xc00000 | assignment).to(uint), 24)
+}
+
+fn write_mode_segment(buf: local mut &[u8], bit_len: uint, data: local &[u8], mode: Mode, version: uint) uint {
+    let pos = write_bits(buf, bit_len, mode_indicator(mode), 4)
+    pos = write_bits(buf, pos, data.length, char_count_bits(mode, version))
 
     if mode == Mode.numeric {
         let i: uint = 0
         while i + 3 <= data.length {
             let v = (data[i] - '0').to(uint) * 100 + (data[i + 1] - '0').to(uint) * 10 + (data[i + 2] - '0').to(uint)
-            bb.append_bits(v, 10)
+            pos = write_bits(buf, pos, v, 10)
             i += 3
         }
         let rem = data.length - i
         if rem == 2 {
             let v = (data[i] - '0').to(uint) * 10 + (data[i + 1] - '0').to(uint)
-            bb.append_bits(v, 7)
+            pos = write_bits(buf, pos, v, 7)
         } else if rem == 1 {
-            bb.append_bits((data[i] - '0').to(uint), 4)
+            pos = write_bits(buf, pos, (data[i] - '0').to(uint), 4)
         }
     } else if mode == Mode.alphanumeric {
         let i: uint = 0
         while i + 2 <= data.length {
             let a = alphanumeric_value(data[i]).to(uint)
             let b = alphanumeric_value(data[i + 1]).to(uint)
-            bb.append_bits(a * 45 + b, 11)
+            pos = write_bits(buf, pos, a * 45 + b, 11)
             i += 2
         }
         if i < data.length {
-            bb.append_bits(alphanumeric_value(data[i]).to(uint), 6)
+            pos = write_bits(buf, pos, alphanumeric_value(data[i]).to(uint), 6)
         }
     } else {
         let i: uint = 0
         while i < data.length {
-            bb.append_bits(data[i].to(uint), 8)
+            pos = write_byte_bits(buf, pos, data[i])
             i++
         }
     }
+    return pos
+}
 
-    let capacity_cw = data_codewords(version, ec)
+fn finish_data_codewords(buf: local mut &[u8], bit_len: uint, capacity_cw: uint) {
     let capacity_bits = capacity_cw * 8
-
-    // Terminator (up to 4 zero bits)
-    let term = capacity_bits - bb.bit_length
+    // Terminator (up to 4 zero bits) + zero-pad to next byte boundary (buf is already zeroed!)
+    let term = capacity_bits - bit_len
     if term > 4 : term = 4
-    bb.append_bits(0, term)
+    let pos = bit_len + term
+    let align = (8 - (pos & 7)) & 7
+    pos += align
 
-    // Pad to next byte boundary
-    let align = (8 - (bb.bit_length & 7)) & 7
-    bb.append_bits(0, align)
-
-    // Pad with alternating 0xEC and 0x11 codewords
-    let out = [u8]{ 0 x capacity_cw }
-    let i: uint = 0
-    while i < bb.bytes.length {
-        out[i] = bb.bytes[i]
-        i++
-    }
+    // Pad remaining codewords with alternating 0xEC and 0x11
+    let i = pos >> 3
     let pad: u8 = 0xec
     while i < capacity_cw {
-        out[i] = pad
+        buf[i] = pad
         pad = pad == 0xec ? 0x11 : 0xec
         i++
     }
-    return out
 }
 
-fn add_ecc_and_interleave(data_cw: local &[u8], version: uint, ec: ErrorCorrection) mut &[u8] {
+// Computes RS error correction and interleaves data + EC codewords directly into `all_cw`
+// with zero intermediate heap allocations.
+fn add_ecc_and_interleave_into(
+    data_cw: local &[u8],
+    version: uint,
+    ec: ErrorCorrection,
+    all_cw: local mut &[u8],
+    rs_gen: local mut &[u8],
+    rs_rem: local mut &[u8]
+) {
     let ec_len = ec_codewords_per_block(version, ec)
     let num_blocks = num_ec_blocks(version, ec)
     let total_cw = total_codewords(version)
     let num_short_blocks = num_blocks - (total_cw % num_blocks)
     let short_block_len = total_cw / num_blocks
     let short_data_len = short_block_len - ec_len
+    let data_total = data_cw.length
+    let long_data_base = short_data_len * num_blocks
 
-    let gen = rs_generator(ec_len)
-    let data_blocks = Array[mut &[u8]]{}
-    let ec_blocks = Array[mut &[u8]]{}
+    rs_generator_into(ec_len, rs_gen)
 
     let offset: uint = 0
     let b: uint = 0
     while b < num_blocks {
-        let dlen = short_data_len + (b < num_short_blocks ? 0 : 1)
-        let block = [u8]{ 0 x dlen }
-        let k: uint = 0
-        while k < dlen {
-            block[k] = data_cw[offset + k]
-            k++
+        let is_long = b >= num_short_blocks
+        let dlen = short_data_len + (is_long ? 1 : 0)
+        let block = data_cw.view(offset, dlen)
+
+        // Interleave this block's data codewords directly into `all_cw`
+        let p: uint = 0
+        while p < short_data_len {
+            all_cw[p * num_blocks + b] = block[p]
+            p++
         }
+        if is_long {
+            all_cw[long_data_base + (b - num_short_blocks)] = block[short_data_len]
+        }
+
+        // Compute RS remainder and interleave EC codewords directly into `all_cw`
+        rs_remainder_into(block, rs_gen, ec_len, rs_rem)
+        p = 0
+        while p < ec_len {
+            all_cw[data_total + p * num_blocks + b] = rs_rem[p]
+            p++
+        }
+
         offset += dlen
-        ec_blocks.append(rs_remainder(block, gen))
-        data_blocks.append(block)
         b++
     }
-
-    let result = [u8]{ 0 x total_cw }
-    let out_idx: uint = 0
-    let max_data_len = short_data_len + (num_short_blocks < num_blocks ? 1 : 0)
-
-    // Interleave data codewords
-    let pos: uint = 0
-    while pos < max_data_len {
-        b = 0
-        while b < num_blocks {
-            let block = data_blocks[b]
-            if pos < block.length {
-                result[out_idx] = block[pos]
-                out_idx++
-            }
-            b++
-        }
-        pos++
-    }
-
-    // Interleave error correction codewords
-    pos = 0
-    while pos < ec_len {
-        b = 0
-        while b < num_blocks {
-            result[out_idx] = ec_blocks[b][pos]
-            out_idx++
-            b++
-        }
-        pos++
-    }
-
-    return result
 }
