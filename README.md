@@ -142,3 +142,7 @@ and encoders reject oversized inputs in O(1) before scanning.
 `make lint` checks the sources (`--deny-warnings`), `make test` runs the test suite, `make example`
 runs the example, and `make docs` regenerates [docs/api.md](docs/api.md) and
 [docs/api-full.md](docs/api-full.md).
+
+## License
+
+[MIT](LICENSE).
