@@ -29,17 +29,23 @@ Namespaces: [main](#main)
 ```js
 // Error correction level (ISO/IEC 18004 Table 12).
 + enum ErrorCorrection { low, medium, quartile, high }
-// Data encoding mode selected automatically for the input.
-+ enum Mode { numeric, alphanumeric, byte }
+// Data encoding mode selected automatically for the input (or explicitly via `Segment`).
++ enum Mode { numeric, alphanumeric, byte, kanji }
+// HMAC digest algorithm for `totp_payload` (`otpauth://totp/...`).
++ enum OtpAlgorithm { sha1, sha256, sha512 }
 // Kind of data segment in a multi-segment QR code (ISO/IEC 18004 Section 7.4).
-+ enum SegmentKind { numeric, alphanumeric, byte, eci }
++ enum SegmentKind { numeric, alphanumeric, byte, kanji, eci }
+// Module geometry used by the SVG renderer.
++ enum SvgShape { square, rounded, dot }
+// Wi-Fi security protocol for `wifi_payload`.
++ enum WifiEncryption { wpa, wep, nopass, sae }
 ```
 
 ## Functions for 'main'
 
 ```js
-// Encodes UTF-8 `text` into a QR code at error correction level `ec`.
-+ fn encode(text: String, ec: ErrorCorrection (ErrorCorrection.medium)) QrCode !Error
+// Encodes text or raw bytes `data` into a QR code at error correction level `ec`.
++ fn encode(data: local &[u8], ec: ErrorCorrection (ErrorCorrection.medium)) QrCode !Error
 // Encodes raw bytes `data` into a QR code at error correction level `ec`.
 + fn encode_bytes(data: local &[u8], ec: ErrorCorrection (ErrorCorrection.medium)) QrCode !Error
 // Encodes raw bytes `data` using exact O(n) dynamic-programming mixed-mode segmentation (switching between Numeric, Alphanumeric, and Byte segments to minimize symbol size).
@@ -52,6 +58,22 @@ Namespaces: [main](#main)
 + fn encode_version(data: local &[u8], version: uint, ec: ErrorCorrection (ErrorCorrection.medium)) QrCode !Error
 // Encodes raw bytes `data` with full control over version bounds, error correction boosting, optimal mixed-mode segmentation, ECI UTF-8 header, and explicit mask selection.
 + fn encode_with_options(data: local &[u8], options: EncodeOptions (EncodeOptions{})) QrCode !Error
+// Builds a geographic location QR code payload (`geo:<lat>,<lon>[,<alt>][?q=<query>]`, RFC 5870).
++ fn geo_payload(latitude: f64, longitude: f64, altitude: ?f64 (null), query: ?String (null)) String
+// Builds a `mailto:` QR code payload with URL-encoded optional headers (`subject`, `body`, `cc`, `bcc`).
++ fn mailto_payload(address: local &[u8], subject: ?String (null), body: ?String (null), cc: ?String (null), bcc: ?String (null)) String
+// Builds an SMS QR code payload (`SMSTO:<phone>` or `SMSTO:<phone>:<body>`).
++ fn sms_payload(phone: local &[u8], body: ?String (null)) String
+// Builds a `tel:` QR code payload, stripping ASCII whitespace from `phone`.
++ fn tel_payload(phone: local &[u8]) String
+// Builds a TOTP authenticator URI payload (`otpauth://totp/...`) compatible with Google Authenticator, 1Password, Authy, and other RFC 6238 authenticator apps.
++ fn totp_payload(secret: local &[u8], account: local &[u8], issuer: ?String (null), algorithm: OtpAlgorithm (OtpAlgorithm.sha1), digits: u8 (6), period: uint (30)) String
+// Builds a URL QR code payload, trimming outer ASCII whitespace and prepending `https://` when no scheme (`://`) is present.
++ fn url_payload(raw_url: local &[u8]) String
+// Builds a vCard 3.0 QR code payload from `card` (RFC 2426), escaping special characters.
++ fn vcard_payload(card: VCard) String
+// Builds a standard Wi-Fi network QR code payload (`WIFI:T:...;S:...;P:...;;`), escaping special characters (`\`, `;`, `,`, `"`, `:`) in `ssid` and `password`.
++ fn wifi_payload(ssid: local &[u8], password: local &[u8] (""), encryption: WifiEncryption (WifiEncryption.wpa), hidden: bool (false)) String
 ```
 
 ## Classes for 'main'
@@ -86,7 +108,7 @@ Namespaces: [main](#main)
     + ec: ErrorCorrection
     // Prepend an ECI 26 (UTF-8) assignment header before the payload.
     + eci_utf8: bool
-    // Optional explicit mask pattern (`0..7`). When `null`, evaluates all 8 masks and selects the one with the lowest ISO penalty score; setting an explicit mask skips the 8-mask evaluation pass. Panics if greater than `7`.
+    // Optional explicit mask pattern (`0..7`). When `null`, evaluates all 8 masks and selects the one with the lowest ISO penalty score; setting an explicit mask skips the 8-mask evaluation pass. Throws `Error.invalid_mask` if greater than `7`.
     + mask: ?u8
     // Maximum QR version to select (`1..40`).
     + max_version: uint
@@ -100,8 +122,8 @@ Namespaces: [main](#main)
 ```js
 // Reusable QR code encoder holding scratch buffers for low- and zero-allocation batch encoding.
 + class Encoder {
-    // Encodes UTF-8 `text` reusing this encoder's scratch buffers.
-    + fn encode(text: String, ec: ErrorCorrection (ErrorCorrection.medium)) QrCode !Error
+    // Encodes text or raw bytes `data` reusing this encoder's scratch buffers.
+    + fn encode(data: local &[u8], ec: ErrorCorrection (ErrorCorrection.medium)) QrCode !Error
     // Encodes raw bytes `data` reusing this encoder's scratch buffers.
     + fn encode_bytes(data: local &[u8], ec: ErrorCorrection (ErrorCorrection.medium)) QrCode !Error
     // Encodes raw bytes `data` using DP mixed-mode optimization, reusing scratch buffers.
@@ -120,6 +142,8 @@ Namespaces: [main](#main)
     + fn encode_with_options(data: local &[u8], options: EncodeOptions (EncodeOptions{})) QrCode !Error
     // Creates a new reusable encoder workspace.
     + static fn new() Encoder
+    // Releases grown scratch buffers so the encoder can be reused with minimal memory.
+    + fn reset() void
 }
 ```
 
@@ -128,6 +152,7 @@ Namespaces: [main](#main)
 + union Error {
     data_too_long(String)
     invalid_version(String)
+    invalid_mask(String)
 
     + get message: String
     + fn to_string() String
@@ -193,7 +218,9 @@ Namespaces: [main](#main)
     // Returns a zero-copy read-only view of row `y` (`size` bytes, where `0` is light and `1` is dark), or an empty slice if `y >= size`.
     + fn row(y: uint) &[u8]
     // Renders the QR code as plain ASCII art using `dark` and `light` strings per module.
-    + fn to_ascii(quiet_zone: uint (2), dark: String ("##"), light: String ("  ")) String
+    + fn to_ascii(quiet_zone: uint (2), dark: local &[u8] ("##"), light: local &[u8] ("  ")) String
+    // Streams plain ASCII art output to `out` and returns the number of bytes written.
+    + fn to_ascii_into(out: Writer, quiet_zone: uint (2), dark: local &[u8] ("##"), light: local &[u8] ("  ")) uint !RenderError
     // Renders raw 8-bit pixels (top row first) for use with `valk-image` or `valk-pdf`.
     + fn to_pixels(scale: uint (1), quiet_zone: uint (4), channels: u8 (1)) mut &[u8]
     // Renders raw 8-bit pixels into caller-owned buffer `out` with zero heap allocations, returning the number of bytes written (`dim * dim * channels`).
@@ -204,23 +231,37 @@ Namespaces: [main](#main)
     + fn to_pixels_with_in(out: local mut &[u8], options: PixelOptions (PixelOptions{})) uint !RenderError
     // Encodes the QR code directly as a 1-bit grayscale PNG image with zero external dependencies.
     + fn to_png(scale: uint (8), quiet_zone: uint (4)) String
+    // Streams a 1-bit PNG image with `options` to `out` and returns the number of bytes written.
+    + fn to_png_into(out: Writer, options: PngOptions (PngOptions{})) uint !RenderError
     // Encodes the QR code as a 1-bit PNG image with custom colors, transparency, and compression.
     + fn to_png_with(options: PngOptions (PngOptions{})) String !RenderError
-    // Renders the QR code as a compact, crisp SVG string.
+    // Renders raw 8-bit RGBA pixels (`dim * dim * 4` bytes) with custom colors.
+    + fn to_rgba(scale: uint (1), quiet_zone: uint (4), dark: Color (Color.black()), light: Color (Color.white())) mut &[u8] !RenderError
+    // Renders raw 8-bit RGBA pixels into caller-owned buffer `out` with zero heap allocations, returning the number of bytes written (`dim * dim * 4`).
+    + fn to_rgba_in(out: local mut &[u8], scale: uint (1), quiet_zone: uint (4), dark: Color (Color.black()), light: Color (Color.white())) uint !RenderError
+    // Renders the QR code as a compact SVG string.
     + fn to_svg(options: SvgOptions (SvgOptions{})) String
+    // Streams a compact SVG document to `out` and returns the number of bytes written.
+    + fn to_svg_into(out: Writer, options: SvgOptions (SvgOptions{})) uint !RenderError
     // Renders the QR code using UTF-8 half-block characters (`▀`, `▄`, `█`, ` `), packing two module rows into each terminal line so the symbol appears square.
     + fn to_terminal(options: TerminalOptions (TerminalOptions{})) String
+    // Streams UTF-8 half-block terminal output to `out` and returns the number of bytes written.
+    + fn to_terminal_into(out: Writer, options: TerminalOptions (TerminalOptions{})) uint !RenderError
     // Appends plain ASCII art output to `out` and returns the number of bytes written.
-    + fn write_ascii(out: ByteBuffer, quiet_zone: uint (2), dark: String ("##"), light: String ("  ")) uint !RenderError
+    + fn write_ascii(out: ByteBuffer, quiet_zone: uint (2), dark: local &[u8] ("##"), light: local &[u8] ("  ")) uint !RenderError
     // Streams plain ASCII art output to `out` and returns the number of bytes written.
-    + fn write_ascii_into(out: Writer, quiet_zone: uint (2), dark: String ("##"), light: String ("  ")) uint !RenderError
+    + fn write_ascii_into(out: Writer, quiet_zone: uint (2), dark: local &[u8] ("##"), light: local &[u8] ("  ")) uint !RenderError
     // Appends a 1-bit PNG image with `options` (grayscale black-on-white or indexed color with custom RGB/alpha) to `out`, returning the number of bytes written.
     + fn write_png(out: ByteBuffer, options: PngOptions (PngOptions{})) uint !RenderError
+    // Renders the QR code as a 1-bit PNG and writes it directly to `path`.
+    + fn write_png_file(path: String, options: PngOptions (PngOptions{})) void !RenderError
     // Streams a 1-bit PNG image with `options` to `out` and returns the number of bytes written.
     + fn write_png_into(out: Writer, options: PngOptions (PngOptions{})) uint !RenderError
     // Appends a compact, crisp SVG document to `out` and returns the number of bytes written.
     + fn write_svg(out: ByteBuffer, options: SvgOptions (SvgOptions{})) uint !RenderError
-    // Streams a compact, crisp SVG document to `out` and returns the number of bytes written.
+    // Renders the QR code as SVG and writes it directly to `path`.
+    + fn write_svg_file(path: String, options: SvgOptions (SvgOptions{})) void !RenderError
+    // Streams a compact SVG document to `out` and returns the number of bytes written.
     + fn write_svg_into(out: Writer, options: SvgOptions (SvgOptions{})) uint !RenderError
     // Appends UTF-8 half-block terminal output (`▀`, `▄`, `█`, ` `) to `out` and returns the number of bytes written.
     + fn write_terminal(out: ByteBuffer, options: TerminalOptions (TerminalOptions{})) uint !RenderError
@@ -258,6 +299,8 @@ Namespaces: [main](#main)
     + fn data() &[u8]
     // Creates an Extended Channel Interpretation (ECI) header segment for `assignment` (`0..999999`).
     + static fn eci(assignment: u32) Segment !SegmentError
+    // Creates a Kanji segment from Shift JIS double-byte pairs (`0x8140..0x9FFC` or `0xE040..0xEBBF`, ISO/IEC 18004 Section 7.4.5). Throws `SegmentError.invalid_kanji` on odd length or invalid pairs.
+    + static fn kanji(sjis_bytes: local &[u8]) Segment !SegmentError
     // Creates a Numeric segment (`0`-`9`). Throws `SegmentError.invalid_numeric` if any byte is outside `'0'..'9'`.
     + static fn numeric(data: local &[u8]) Segment !SegmentError
     // Splits `data` into the bit-optimal sequence of Numeric, Alphanumeric, and Byte segments for the character-count bit widths of `version` (`1..9`, `10..26`, or `27..40`) using exact O(n) dynamic programming.
@@ -272,6 +315,7 @@ Namespaces: [main](#main)
 + union SegmentError {
     invalid_numeric(String)
     invalid_alphanumeric(String)
+    invalid_kanji(String)
     invalid_eci(String)
 
     + get message: String
@@ -282,23 +326,55 @@ Namespaces: [main](#main)
 ```js
 // Options for rendering a QR code as an SVG document.
 + class SvgOptions {
+    // Corner radius in module units (`0.0..0.5`) when `shape` is `SvgShape.rounded`.
+    + corner_radius: f64
     // Fill color for dark modules.
     + dark: String
-    // Fill color for the background; set to `""` for a transparent background.
-    + light: String
+    // Fill color for the background; set to `null` or `""` for a transparent background.
+    + light: ?String
     // Pixel size of a single module in the SVG `width` and `height` attributes.
     + module_size: uint
     // Border width in modules around the QR code (ISO standard recommends 4).
     + quiet_zone: uint
+    // Module shape (`square`, `rounded`, or `dot`).
+    + shape: SvgShape
 }
 ```
 
 ```js
 // Options for rendering a QR code to a UTF-8 terminal using half-block characters.
 + class TerminalOptions {
+    // Wrap each line with ANSI high-contrast black-on-white escape codes so the QR code scans cleanly regardless of the terminal color theme.
+    + ansi: bool
     // Swap foreground and background blocks (set `true` for dark-background terminals so the quiet zone appears bright and phone cameras scan it cleanly).
     + invert: bool
     // Border width in modules around the QR code.
     + quiet_zone: uint
+}
+```
+
+```js
+// Contact fields for building a vCard 3.0 QR code payload with `vcard_payload`.
++ class VCard {
+    // Street / postal address (`ADR:;;address;;;;`).
+    + address: ?String
+    // Email address (`EMAIL:`).
+    + email: ?String
+    // Given / first name (`N:;first;;;`).
+    + first_name: String
+    // Display name (`FN:`). Synthesized from `first_name` / `last_name` when empty.
+    + full_name: String
+    // Family / last name (`N:last;;;;`).
+    + last_name: String
+    // Free-form note (`NOTE:`).
+    + note: ?String
+    // Company or organization (`ORG:`).
+    + organization: ?String
+    // Telephone number (`TEL:`).
+    + phone: ?String
+    // Job title (`TITLE:`).
+    + title: ?String
+    // Website URL (`URL:`).
+    + url: ?String
 }
 ```

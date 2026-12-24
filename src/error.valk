@@ -3,14 +3,17 @@
 /// - `data_too_long(message)`: the input exceeds the capacity of version 40 (or the requested version)
 ///   at the chosen error correction level.
 /// - `invalid_version(message)`: the requested QR version is outside `1..40`.
+/// - `invalid_mask(message)`: the requested mask pattern is outside `0..7`.
 + union Error {
     data_too_long(String)
     invalid_version(String)
+    invalid_mask(String)
 
     + get message: String {
         return match this : String {
             .data_too_long(msg) => msg
             .invalid_version(msg) => msg
+            .invalid_mask(msg) => msg
         }
     }
 
@@ -50,16 +53,19 @@
 ///
 /// - `invalid_numeric(message)`: byte outside ASCII `'0'..'9'` in a numeric segment.
 /// - `invalid_alphanumeric(message)`: byte outside the QR alphanumeric charset in an alphanumeric segment.
+/// - `invalid_kanji(message)`: odd byte length or Shift JIS pair outside the ISO/IEC 18004 Kanji range.
 /// - `invalid_eci(message)`: ECI assignment number is outside `0..999999`.
 + union SegmentError {
     invalid_numeric(String)
     invalid_alphanumeric(String)
+    invalid_kanji(String)
     invalid_eci(String)
 
     + get message: String {
         return match this : String {
             .invalid_numeric(msg) => msg
             .invalid_alphanumeric(msg) => msg
+            .invalid_kanji(msg) => msg
             .invalid_eci(msg) => msg
         }
     }

@@ -1,0 +1,106 @@
+use qrcode
+
+test "Wi-Fi payload builder with encryption modes, hidden flag, and escaping" {
+    assert(qrcode.wifi_payload("MyNet", "secret123") == "WIFI:T:WPA;S:MyNet;P:secret123;;")
+    assert(qrcode.wifi_payload("Cafe", "", qrcode.WifiEncryption.nopass) == "WIFI:T:nopass;S:Cafe;;")
+    assert(qrcode.wifi_payload("Cafe", "ignored", qrcode.WifiEncryption.nopass) == "WIFI:T:nopass;S:Cafe;;")
+    assert(qrcode.wifi_payload("Legacy", "abcde", qrcode.WifiEncryption.wep) == "WIFI:T:WEP;S:Legacy;P:abcde;;")
+    assert(qrcode.wifi_payload("FastNet", "p@ss", qrcode.WifiEncryption.sae, true) == "WIFI:T:SAE;S:FastNet;P:p@ss;H:true;;")
+
+    // Special chars (\ ; , " :) must be escaped
+    let escaped = qrcode.wifi_payload("A;B:C,D\"E\\F", "p;w:1")
+    assert(escaped == "WIFI:T:WPA;S:A\\;B\\:C\\,D\\\"E\\\\F;P:p\\;w\\:1;;")
+
+    let qr = qrcode.encode(escaped) ! { assert(false) return }
+    assert(qr.version >= 1)
+}
+
+test "vCard 3.0 payload builder with fields, synthesis, and escaping" {
+    let full = qrcode.vcard_payload(qrcode.VCard {
+        first_name: "Ada",
+        last_name: "Lovelace",
+        organization: "Analytical;Engine,Ltd",
+        title: "Mathematician",
+        phone: "+44-20-7946-0958",
+        email: "ada@example.org",
+        url: "https://example.org",
+        address: "12 St James's Square, London",
+        note: "Line 1\nLine 2\\end"
+    })
+    assert(full.starts_with("BEGIN:VCARD\r\nVERSION:3.0\r\n"))
+    assert(full.contains("N:Lovelace;Ada;;;\r\n"))
+    assert(full.contains("FN:Ada Lovelace\r\n"))
+    assert(full.contains("ORG:Analytical\\;Engine\\,Ltd\r\n"))
+    assert(full.contains("TITLE:Mathematician\r\n"))
+    assert(full.contains("TEL:+44-20-7946-0958\r\n"))
+    assert(full.contains("EMAIL:ada@example.org\r\n"))
+    assert(full.contains("URL:https://example.org\r\n"))
+    assert(full.contains("ADR:;;12 St James's Square\\, London;;;;\r\n"))
+    assert(full.contains("NOTE:Line 1\\nLine 2\\\\end\r\n"))
+    assert(full.ends_with("END:VCARD"))
+
+    // Explicit full_name without first/last name
+    let simple = qrcode.vcard_payload(qrcode.VCard { full_name: "Valk Team" })
+    assert(simple == "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Valk Team\r\nEND:VCARD")
+
+    let qr = qrcode.encode(full) ! { assert(false) return }
+    assert(qr.version >= 1)
+}
+
+test "URL, mailto, tel, SMS, and Geo payload builders" {
+    // URL
+    assert(qrcode.url_payload("https://valk-lang.dev") == "https://valk-lang.dev")
+    assert(qrcode.url_payload("http://example.com/a") == "http://example.com/a")
+    assert(qrcode.url_payload("  valk-lang.dev/docs  ") == "https://valk-lang.dev/docs")
+    assert(qrcode.url_payload("myapp://open/123") == "myapp://open/123")
+    assert(qrcode.url_payload("   ") == "")
+
+    // mailto
+    assert(qrcode.mailto_payload("hi@valk-lang.dev") == "mailto:hi@valk-lang.dev")
+    assert(qrcode.mailto_payload(
+        "hi@valk-lang.dev",
+        "Hello & Welcome",
+        "Line 1\nLine 2",
+        "cc@example.com",
+        "bcc@example.com"
+    ) == "mailto:hi@valk-lang.dev?subject=Hello%20%26%20Welcome&body=Line%201%0ALine%202&cc=cc%40example.com&bcc=bcc%40example.com")
+
+    // tel
+    assert(qrcode.tel_payload("+1 555 123 4567") == "tel:+15551234567")
+    assert(qrcode.tel_payload("TEL:+31 20 1234") == "tel:+31201234")
+
+    // SMS
+    assert(qrcode.sms_payload("+1 555 987 6543") == "SMSTO:+15559876543")
+    assert(qrcode.sms_payload("+15559876543", "Hello there!") == "SMSTO:+15559876543:Hello there!")
+
+    // Geo
+    assert(qrcode.geo_payload(52.3676, 4.9041) == "geo:52.3676,4.9041")
+    assert(qrcode.geo_payload(-33.8688, 151.2093, 12.5, "Sydney Opera House") == "geo:-33.8688,151.2093,12.5?q=Sydney%20Opera%20House")
+}
+
+test "TOTP otpauth:// payload builder" {
+    // Default SHA1 / 6 digits / 30s omits default params, normalizes secret
+    let def_uri = qrcode.totp_payload("jbsw y3dp-ehpk 3pxp", "alice@example.com", "Example App")
+    assert(def_uri == "otpauth://totp/Example%20App:alice%40example.com?secret=JBSWY3DPEHPK3PXP&issuer=Example%20App")
+
+    // Without issuer
+    let no_iss = qrcode.totp_payload("JBSWY3DPEHPK3PXP", "alice")
+    assert(no_iss == "otpauth://totp/alice?secret=JBSWY3DPEHPK3PXP")
+
+    // Custom SHA256, 8 digits, 60s period
+    let custom = qrcode.totp_payload(
+        "JBSWY3DPEHPK3PXP",
+        "bob@acme.io",
+        "Acme",
+        qrcode.OtpAlgorithm.sha256,
+        8,
+        60
+    )
+    assert(custom == "otpauth://totp/Acme:bob%40acme.io?secret=JBSWY3DPEHPK3PXP&issuer=Acme&algorithm=SHA256&digits=8&period=60")
+
+    let sha512 = qrcode.totp_payload("SECRET", "u", null, qrcode.OtpAlgorithm.sha512)
+    assert(sha512 == "otpauth://totp/u?secret=SECRET&algorithm=SHA512")
+
+    let qr = qrcode.encode(custom) ! { assert(false) return }
+    assert(qr.version >= 1)
+}

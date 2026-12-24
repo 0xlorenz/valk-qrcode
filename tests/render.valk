@@ -1,5 +1,6 @@
 use qrcode
 use valk.compress
+use valk.fs
 use valk.io
 
 class ChunkedWriter is io.Writer {
@@ -511,4 +512,139 @@ test "Renderer checked arithmetic, DoS dimension limits, and channel validation"
         err_ascii = true
     }
     assert(err_ascii)
+}
+
+test "SVG shapes (rounded, dot) and nullable transparent background" {
+    let qr = qrcode.encode("SHAPES") ! { assert(false) return }
+
+    // Nullable transparent background
+    let transp = qr.to_svg(qrcode.SvgOptions { light: null })
+    assert(!transp.contains("<rect"))
+    assert(transp.contains("shape-rendering=\"crispEdges\""))
+
+    // Rounded shape uses smooth arcs (no crispEdges)
+    let rounded = qr.to_svg(qrcode.SvgOptions {
+        module_size: 10,
+        quiet_zone: 2,
+        shape: qrcode.SvgShape.rounded,
+        corner_radius: 0.35
+    })
+    assert(!rounded.contains("shape-rendering=\"crispEdges\""))
+    assert(rounded.contains("a0.35 0.35 0 0 1 0.35 0.35"))
+    assert(rounded.ends_with("\"/></svg>"))
+
+    // Full pill radius (clamped at 0.5) omits vertical straight segments
+    let pill = qr.to_svg(qrcode.SvgOptions {
+        shape: qrcode.SvgShape.rounded,
+        corner_radius: 0.9
+    })
+    assert(pill.contains("a0.5 0.5 0 0 1 0.5 0.5"))
+    assert(!pill.contains("v0"))
+
+    // Radius 0 falls back cleanly to crisp square
+    let zero_r = qr.to_svg(qrcode.SvgOptions {
+        shape: qrcode.SvgShape.rounded,
+        corner_radius: 0.0
+    })
+    assert(zero_r.contains("shape-rendering=\"crispEdges\""))
+
+    // Dot shape emits one circular arc pair per dark module
+    let dots = qr.to_svg(qrcode.SvgOptions {
+        quiet_zone: 1,
+        shape: qrcode.SvgShape.dot
+    })
+    assert(!dots.contains("shape-rendering=\"crispEdges\""))
+    assert(dots.contains("M1.5 1.05a.45 .45 0 1 0 0 .9a.45 .45 0 1 0 0 -.9z"))
+    let dark_count: uint = 0
+    let mods = qr.modules()
+    let i: uint = 0
+    while i < mods.length {
+        if mods[i] != 0 : dark_count++
+        i++
+    }
+    let dot_parts = dots.split(".05a.45 .45 0 1 0 0 .9a.45 .45 0 1 0 0 -.9z")
+    assert(dot_parts.length == dark_count + 1)
+}
+
+test "Terminal ANSI mode, to_*_into ByteBuffer fast-path, to_rgba/to_rgba_in, and file writers" {
+    let qr = qrcode.encode("VALK-0.12") ! { assert(false) return }
+
+    // ANSI high-contrast terminal mode
+    let ansi = qr.to_terminal(qrcode.TerminalOptions { quiet_zone: 1, invert: false, ansi: true })
+    let ansi_lines = ansi.split("\n")
+    assert(ansi_lines.length > 5)
+    assert(ansi_lines[0].starts_with("\x1b[30;47m"))
+    assert(ansi_lines[0].ends_with("\x1b[0m"))
+
+    let ansi_inv = qr.to_terminal(qrcode.TerminalOptions { quiet_zone: 1, invert: true, ansi: true })
+    assert(ansi_inv.starts_with("\x1b[97;40m"))
+    assert(ansi_inv.contains("\x1b[0m\n"))
+
+    // to_*_into direct ByteBuffer fast-path
+    let bb = ByteBuffer.new(64)
+    let n_svg = qr.to_svg_into(bb) ! { assert(false) return }
+    assert(n_svg == qr.to_svg().bytes)
+    assert(bb.to_string() == qr.to_svg())
+
+    bb.clear()
+    let n_png = qr.to_png_into(bb) ! { assert(false) return }
+    assert(n_png == qr.to_png().bytes)
+    assert(bb.to_string() == qr.to_png())
+
+    bb.clear()
+    let n_term = qr.to_terminal_into(bb) ! { assert(false) return }
+    assert(n_term == qr.to_terminal().bytes)
+    assert(bb.to_string() == qr.to_terminal())
+
+    bb.clear()
+    let n_ascii = qr.to_ascii_into(bb) ! { assert(false) return }
+    assert(n_ascii == qr.to_ascii().bytes)
+    assert(bb.to_string() == qr.to_ascii())
+
+    // to_rgba and to_rgba_in with qz=0 and scale=3 (tests scanline copy optimization)
+    let dark = qrcode.Color.rgba(12, 34, 56, 255)
+    let light = qrcode.Color.rgba(250, 240, 230, 0)
+    let dim0 = qr.image_size(3, 0)
+    let rgba = qr.to_rgba(3, 0, dark, light) ! { assert(false) return }
+    assert(rgba.length == dim0 * dim0 * 4)
+    // Verify every single pixel matches qr.at
+    let py: uint = 0
+    while py < dim0 {
+        let px: uint = 0
+        while px < dim0 {
+            let is_dark = qr.at(px / 3, py / 3)
+            let at = (py * dim0 + px) * 4
+            if is_dark {
+                assert(rgba[at] == 12 && rgba[at + 1] == 34 && rgba[at + 2] == 56 && rgba[at + 3] == 255)
+            } else {
+                assert(rgba[at] == 250 && rgba[at + 1] == 240 && rgba[at + 2] == 230 && rgba[at + 3] == 0)
+            }
+            px++
+        }
+        py++
+    }
+
+    let out_buf = [u8]{ 0 x rgba.length }
+    let rw = qr.to_rgba_in(out_buf, 3, 0, dark, light) ! { assert(false) return }
+    assert(rw == rgba.length)
+    let k: uint = 0
+    while k < rw {
+        assert(out_buf[k] == rgba[k])
+        k++
+    }
+
+    // write_png_file and write_svg_file round-trip
+    let png_path = "/tmp/valk_qrcode_test_out.png"
+    let svg_path = "/tmp/valk_qrcode_test_out.svg"
+    qr.write_png_file(png_path, qrcode.PngOptions { scale: 4, quiet_zone: 2 }) ! { assert(false) return }
+    qr.write_svg_file(svg_path, qrcode.SvgOptions { module_size: 4, quiet_zone: 2 }) ! { assert(false) return }
+
+    let disk_png = fs.read(png_path) ! { assert(false) return }
+    let disk_svg = fs.read(svg_path) ! { assert(false) return }
+    let expected_png = qr.to_png(4, 2)
+    let expected_svg = qr.to_svg(qrcode.SvgOptions { module_size: 4, quiet_zone: 2 })
+    assert(disk_png == expected_png)
+    assert(disk_svg == expected_svg)
+    fs.delete_file(png_path) ! {}
+    fs.delete_file(svg_path) ! {}
 }

@@ -1,3 +1,5 @@
+use valk.mem
+
 /// A generated QR code symbol (ISO/IEC 18004).
 ///
 /// Inspect individual modules with `at(x, y)` or zero-copy views `modules()` and `row(y)`,
@@ -45,12 +47,8 @@ class MatrixBuilder {
     static fn from_buffers(version: uint, ec: ErrorCorrection, modules: mut &[u8], is_func: mut &[u8]) SELF {
         let size = 17 + 4 * version
         let total = size * size
-        let i: uint = 0
-        while i < total {
-            modules[i] = 0
-            is_func[i] = 0
-            i++
-        }
+        mem.clear(modules.view(0, total))
+        mem.clear(is_func.view(0, total))
         return SELF {
             version: version,
             size: size,
@@ -228,18 +226,106 @@ class MatrixBuilder {
         let size = this.size
         let mods = this.modules
         let func = this.is_func
-        let y: uint = 0
-        while y < size {
-            let row_off = y * size
-            let x: uint = 0
-            while x < size {
-                let idx = row_off + x
-                if func[idx] == 0 && mask_bit(mask, x, y) {
-                    mods[idx] = mods[idx] ^ 1
+        if mask == 0 {
+            let y: uint = 0
+            while y < size {
+                let row_off = y * size
+                let x: uint = y & 1
+                while x < size {
+                    let idx = row_off + x
+                    if func[idx] == 0 : mods[idx] = mods[idx] ^ 1
+                    x += 2
                 }
-                x++
+                y++
             }
-            y++
+        } else if mask == 1 {
+            let y: uint = 0
+            while y < size {
+                let row_off = y * size
+                let x: uint = 0
+                while x < size {
+                    let idx = row_off + x
+                    if func[idx] == 0 : mods[idx] = mods[idx] ^ 1
+                    x++
+                }
+                y += 2
+            }
+        } else if mask == 2 {
+            let y: uint = 0
+            while y < size {
+                let row_off = y * size
+                let x: uint = 0
+                while x < size {
+                    let idx = row_off + x
+                    if func[idx] == 0 : mods[idx] = mods[idx] ^ 1
+                    x += 3
+                }
+                y++
+            }
+        } else if mask == 3 {
+            let y: uint = 0
+            while y < size {
+                let row_off = y * size
+                let rem = y % 3
+                let x: uint = rem == 0 ? 0 : (3 - rem)
+                while x < size {
+                    let idx = row_off + x
+                    if func[idx] == 0 : mods[idx] = mods[idx] ^ 1
+                    x += 3
+                }
+                y++
+            }
+        } else if mask == 4 {
+            let y: uint = 0
+            while y < size {
+                let row_off = y * size
+                let yh = y >> 1
+                let x: uint = 0
+                while x < size {
+                    let idx = row_off + x
+                    if func[idx] == 0 && ((yh + x / 3) & 1) == 0 : mods[idx] = mods[idx] ^ 1
+                    x++
+                }
+                y++
+            }
+        } else if mask == 5 {
+            let y: uint = 0
+            while y < size {
+                let row_off = y * size
+                let x: uint = 0
+                while x < size {
+                    let idx = row_off + x
+                    let p = y * x
+                    if func[idx] == 0 && ((p & 1) + (p % 3)) == 0 : mods[idx] = mods[idx] ^ 1
+                    x++
+                }
+                y++
+            }
+        } else if mask == 6 {
+            let y: uint = 0
+            while y < size {
+                let row_off = y * size
+                let x: uint = 0
+                while x < size {
+                    let idx = row_off + x
+                    let p = y * x
+                    if func[idx] == 0 && (((p & 1) + (p % 3)) & 1) == 0 : mods[idx] = mods[idx] ^ 1
+                    x++
+                }
+                y++
+            }
+        } else {
+            let y: uint = 0
+            while y < size {
+                let row_off = y * size
+                let x: uint = 0
+                while x < size {
+                    let idx = row_off + x
+                    if func[idx] == 0 && ((((y + x) & 1) + ((y * x) % 3)) & 1) == 0 : mods[idx] = mods[idx] ^ 1
+                    x++
+                }
+                y++
+            }
         }
     }
 
@@ -335,17 +421,6 @@ class MatrixBuilder {
 
         return score
     }
-}
-
-fn mask_bit(mask: u8, x: uint, y: uint) bool {
-    if mask == 0 : return ((y + x) & 1) == 0
-    if mask == 1 : return (y & 1) == 0
-    if mask == 2 : return (x % 3) == 0
-    if mask == 3 : return ((y + x) % 3) == 0
-    if mask == 4 : return (((y / 2) + (x / 3)) & 1) == 0
-    if mask == 5 : return ((y * x) & 1) + ((y * x) % 3) == 0
-    if mask == 6 : return ((((y * x) & 1) + ((y * x) % 3)) & 1) == 0
-    return ((((y + x) & 1) + ((y * x) % 3)) & 1) == 0
 }
 
 fn build_matrix_into(

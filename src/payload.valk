@@ -1,0 +1,377 @@
+use valk.url
+
+/// Wi-Fi security protocol for `wifi_payload`.
++ enum WifiEncryption {
+    /// WPA / WPA2 / WPA3-Personal (`WPA`).
+    wpa
+    /// Legacy WEP (`WEP`).
+    wep
+    /// Open network without password (`nopass`).
+    nopass
+    /// Explicit WPA3-SAE (`SAE`).
+    sae
+}
+
+/// HMAC digest algorithm for `totp_payload` (`otpauth://totp/...`).
++ enum OtpAlgorithm {
+    /// HMAC-SHA1 (default).
+    sha1
+    /// HMAC-SHA256.
+    sha256
+    /// HMAC-SHA512.
+    sha512
+}
+
+/// Contact fields for building a vCard 3.0 QR code payload with `vcard_payload`.
++ class VCard {
+    /// Display name (`FN:`). Synthesized from `first_name` / `last_name` when empty.
+    + full_name: String ("")
+    /// Given / first name (`N:;first;;;`).
+    + first_name: String ("")
+    /// Family / last name (`N:last;;;;`).
+    + last_name: String ("")
+    /// Company or organization (`ORG:`).
+    + organization: ?String (null)
+    /// Job title (`TITLE:`).
+    + title: ?String (null)
+    /// Telephone number (`TEL:`).
+    + phone: ?String (null)
+    /// Email address (`EMAIL:`).
+    + email: ?String (null)
+    /// Website URL (`URL:`).
+    + url: ?String (null)
+    /// Street / postal address (`ADR:;;address;;;;`).
+    + address: ?String (null)
+    /// Free-form note (`NOTE:`).
+    + note: ?String (null)
+}
+
+/// Builds a standard Wi-Fi network QR code payload (`WIFI:T:...;S:...;P:...;;`),
+/// escaping special characters (`\`, `;`, `,`, `"`, `:`) in `ssid` and `password`.
++ fn wifi_payload(
+    ssid: local &[u8],
+    password: local &[u8] (""),
+    encryption: WifiEncryption (WifiEncryption.wpa),
+    hidden: bool (false)
+) String {
+    let out = ByteBuffer.new(ssid.length + password.length + 32)
+    out.write("WIFI:T:")
+    if encryption == WifiEncryption.wpa : out.write("WPA")
+    else if encryption == WifiEncryption.wep : out.write("WEP")
+    else if encryption == WifiEncryption.sae : out.write("SAE")
+    else : out.write("nopass")
+    out.write(";S:")
+    write_wifi_escaped(out, ssid)
+    if encryption != WifiEncryption.nopass && password.length > 0 {
+        out.write(";P:")
+        write_wifi_escaped(out, password)
+    }
+    if hidden : out.write(";H:true")
+    out.write(";;")
+    return out.into_string()
+}
+
+/// Builds a vCard 3.0 QR code payload from `card` (RFC 2426), escaping special characters.
++ fn vcard_payload(card: VCard) String {
+    let out = ByteBuffer.new(256)
+    out.write("BEGIN:VCARD\r\nVERSION:3.0\r\n")
+
+    if card.last_name.bytes > 0 || card.first_name.bytes > 0 {
+        out.write("N:")
+        write_vcard_escaped(out, card.last_name)
+        out.write_byte(';')
+        write_vcard_escaped(out, card.first_name)
+        out.write(";;;\r\n")
+    }
+
+    out.write("FN:")
+    if card.full_name.bytes > 0 {
+        write_vcard_escaped(out, card.full_name)
+    } else if card.first_name.bytes > 0 && card.last_name.bytes > 0 {
+        write_vcard_escaped(out, card.first_name)
+        out.write_byte(' ')
+        write_vcard_escaped(out, card.last_name)
+    } else if card.first_name.bytes > 0 {
+        write_vcard_escaped(out, card.first_name)
+    } else {
+        write_vcard_escaped(out, card.last_name)
+    }
+    out.write("\r\n")
+
+    let org = card.organization
+    if isset(org) && org.bytes > 0 {
+        out.write("ORG:")
+        write_vcard_escaped(out, org)
+        out.write("\r\n")
+    }
+    let title = card.title
+    if isset(title) && title.bytes > 0 {
+        out.write("TITLE:")
+        write_vcard_escaped(out, title)
+        out.write("\r\n")
+    }
+    let phone = card.phone
+    if isset(phone) && phone.bytes > 0 {
+        out.write("TEL:")
+        write_vcard_escaped(out, phone)
+        out.write("\r\n")
+    }
+    let email = card.email
+    if isset(email) && email.bytes > 0 {
+        out.write("EMAIL:")
+        write_vcard_escaped(out, email)
+        out.write("\r\n")
+    }
+    let site = card.url
+    if isset(site) && site.bytes > 0 {
+        out.write("URL:")
+        write_vcard_escaped(out, site)
+        out.write("\r\n")
+    }
+    let addr = card.address
+    if isset(addr) && addr.bytes > 0 {
+        out.write("ADR:;;")
+        write_vcard_escaped(out, addr)
+        out.write(";;;;\r\n")
+    }
+    let note = card.note
+    if isset(note) && note.bytes > 0 {
+        out.write("NOTE:")
+        write_vcard_escaped(out, note)
+        out.write("\r\n")
+    }
+
+    out.write("END:VCARD")
+    return out.into_string()
+}
+
+/// Builds a URL QR code payload, trimming outer ASCII whitespace and prepending
+/// `https://` when no scheme (`://`) is present.
++ fn url_payload(raw_url: local &[u8]) String {
+    let trimmed = trim_ascii_ws(raw_url)
+    if trimmed.length == 0 : return ""
+    if has_url_scheme(trimmed) : return trimmed.to_string()
+    let out = ByteBuffer.new(trimmed.length + 8)
+    out.write("https://")
+    out.write(trimmed)
+    return out.into_string()
+}
+
+/// Builds a `mailto:` QR code payload with URL-encoded optional headers (`subject`, `body`, `cc`, `bcc`).
++ fn mailto_payload(
+    address: local &[u8],
+    subject: ?String (null),
+    body: ?String (null),
+    cc: ?String (null),
+    bcc: ?String (null)
+) String {
+    let out = ByteBuffer.new(address.length + 64)
+    out.write("mailto:")
+    out.write(trim_ascii_ws(address))
+    let sep: u8 = '?'
+    if isset(subject) && subject.bytes > 0 {
+        out.write_byte(sep)
+        out.write("subject=")
+        url.encode_into(subject, out) ! {}
+        sep = '&'
+    }
+    if isset(body) && body.bytes > 0 {
+        out.write_byte(sep)
+        out.write("body=")
+        url.encode_into(body, out) ! {}
+        sep = '&'
+    }
+    if isset(cc) && cc.bytes > 0 {
+        out.write_byte(sep)
+        out.write("cc=")
+        url.encode_into(cc, out) ! {}
+        sep = '&'
+    }
+    if isset(bcc) && bcc.bytes > 0 {
+        out.write_byte(sep)
+        out.write("bcc=")
+        url.encode_into(bcc, out) ! {}
+    }
+    return out.into_string()
+}
+
+/// Builds a `tel:` QR code payload, stripping ASCII whitespace from `phone`.
++ fn tel_payload(phone: local &[u8]) String {
+    let trimmed = trim_ascii_ws(phone)
+    let has_prefix = trimmed.length >= 4 &&
+        (trimmed[0] == 't' || trimmed[0] == 'T') &&
+        (trimmed[1] == 'e' || trimmed[1] == 'E') &&
+        (trimmed[2] == 'l' || trimmed[2] == 'L') &&
+        trimmed[3] == ':'
+    let body = has_prefix ? trimmed.view(4, trimmed.length - 4) : trimmed
+    let out = ByteBuffer.new(body.length + 4)
+    out.write("tel:")
+    let i: uint = 0
+    while i < body.length {
+        let b = body[i]
+        if b != ' ' && b != '\t' : out.write_byte(b)
+        i++
+    }
+    return out.into_string()
+}
+
+/// Builds an SMS QR code payload (`SMSTO:<phone>` or `SMSTO:<phone>:<body>`).
++ fn sms_payload(phone: local &[u8], body: ?String (null)) String {
+    let clean = trim_ascii_ws(phone)
+    let out = ByteBuffer.new(clean.length + (isset(body) ? body.bytes : 0) + 16)
+    out.write("SMSTO:")
+    let i: uint = 0
+    while i < clean.length {
+        let b = clean[i]
+        if b != ' ' && b != '\t' : out.write_byte(b)
+        i++
+    }
+    if isset(body) && body.bytes > 0 {
+        out.write_byte(':')
+        out.write(body)
+    }
+    return out.into_string()
+}
+
+/// Builds a geographic location QR code payload (`geo:<lat>,<lon>[,<alt>][?q=<query>]`, RFC 5870).
++ fn geo_payload(
+    latitude: f64,
+    longitude: f64,
+    altitude: ?f64 (null),
+    query: ?String (null)
+) String {
+    let out = ByteBuffer.new(64)
+    out.write("geo:")
+    out.write_f64_ascii(latitude, 6, true)
+    out.write_byte(',')
+    out.write_f64_ascii(longitude, 6, true)
+    if isset(altitude) {
+        out.write_byte(',')
+        out.write_f64_ascii(altitude, 3, true)
+    }
+    if isset(query) && query.bytes > 0 {
+        out.write("?q=")
+        url.encode_into(query, out) ! {}
+    }
+    return out.into_string()
+}
+
+/// Builds a TOTP authenticator URI payload (`otpauth://totp/...`) compatible with
+/// Google Authenticator, 1Password, Authy, and other RFC 6238 authenticator apps.
+///
+/// Strips whitespace and uppercases `secret`. Omits `algorithm`, `digits`, and `period`
+/// query parameters when set to their standard defaults (`SHA1`, `6`, `30`).
++ fn totp_payload(
+    secret: local &[u8],
+    account: local &[u8],
+    issuer: ?String (null),
+    algorithm: OtpAlgorithm (OtpAlgorithm.sha1),
+    digits: u8 (6),
+    period: uint (30)
+) String {
+    let out = ByteBuffer.new(secret.length + account.length + 64)
+    out.write("otpauth://totp/")
+    if isset(issuer) && issuer.bytes > 0 {
+        url.encode_into(issuer, out) ! {}
+        out.write_byte(':')
+    }
+    url.encode_into(account, out) ! {}
+    out.write("?secret=")
+    let i: uint = 0
+    while i < secret.length {
+        let b = secret[i]
+        if b != ' ' && b != '\t' && b != '-' {
+            if b >= 'a' && b <= 'z' {
+                out.write_byte(b - 32)
+            } else {
+                out.write_byte(b)
+            }
+        }
+        i++
+    }
+    if isset(issuer) && issuer.bytes > 0 {
+        out.write("&issuer=")
+        url.encode_into(issuer, out) ! {}
+    }
+    if algorithm == OtpAlgorithm.sha256 {
+        out.write("&algorithm=SHA256")
+    } else if algorithm == OtpAlgorithm.sha512 {
+        out.write("&algorithm=SHA512")
+    }
+    if digits != 6 && digits > 0 {
+        out.write("&digits=")
+        out.write_uint_ascii(digits.to(uint))
+    }
+    if period != 30 && period > 0 {
+        out.write("&period=")
+        out.write_uint_ascii(period)
+    }
+    return out.into_string()
+}
+
+fn write_wifi_escaped(out: ByteBuffer, data: local &[u8]) {
+    let start: uint = 0
+    let i: uint = 0
+    while i < data.length {
+        let b = data[i]
+        if b == '\\' || b == ';' || b == ',' || b == '"' || b == ':' {
+            if i > start : out.write(data.view(start, i - start))
+            out.write_byte('\\')
+            out.write_byte(b)
+            start = i + 1
+        }
+        i++
+    }
+    if start < data.length : out.write(data.view(start, data.length - start))
+}
+
+fn write_vcard_escaped(out: ByteBuffer, data: local &[u8]) {
+    let start: uint = 0
+    let i: uint = 0
+    while i < data.length {
+        let b = data[i]
+        if b == '\\' || b == ';' || b == ',' || b == '\n' || b == '\r' {
+            if i > start : out.write(data.view(start, i - start))
+            if b == '\n' {
+                out.write("\\n")
+            } else if b != '\r' {
+                out.write_byte('\\')
+                out.write_byte(b)
+            }
+            start = i + 1
+        }
+        i++
+    }
+    if start < data.length : out.write(data.view(start, data.length - start))
+}
+
+fn trim_ascii_ws(data: local &[u8]) local &[u8] {
+    let s: uint = 0
+    let e = data.length
+    while s < e {
+        let b = data[s]
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' : break
+        s++
+    }
+    while e > s {
+        let b = data[e - 1]
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' : break
+        e--
+    }
+    return data.view(s, e - s)
+}
+
+fn has_url_scheme(data: local &[u8]) bool {
+    let i: uint = 0
+    while i + 2 < data.length {
+        let b = data[i]
+        if b == ':' {
+            return i > 0 && data[i + 1] == '/' && data[i + 2] == '/'
+        }
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+            (i > 0 && ((b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.'))
+        if !ok : return false
+        i++
+    }
+    return false
+}

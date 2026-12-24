@@ -703,3 +703,102 @@ test "Early input length rejection before scanning oversized buffers" {
     }
     assert(rejected_opt)
 }
+
+test "Kanji mode (ISO 18004 Section 7.4.5): exact bitstream, version groups, and validation" {
+    // ISO 18004 Section 7.4.5 reference example: 点 (0x935F -> 0x0D9F) + 茗 (0xE4AA -> 0x1AAA)
+    let sjis = [u8]{ 0x93, 0x5f, 0xe4, 0xaa }
+    let seg = qrcode.Segment.kanji(sjis) ! { assert(false) return }
+    assert(seg.kind == qrcode.SegmentKind.kanji)
+    assert(seg.data().length == 4)
+
+    let qr1 = qrcode.encode_segments(Array[qrcode.Segment]{ seg }, qrcode.ErrorCorrection.medium) ! {
+        assert(false)
+        return
+    }
+    assert(qr1.version == 1)
+    assert(qr1.mode == qrcode.Mode.kanji)
+    let d1 = deinterleave_and_verify_rs(extract_all_codewords(qr1), 1, 10)
+    assert(read_bits_from(d1, 0, 4) == 8)       // Kanji mode 1000
+    assert(read_bits_from(d1, 4, 8) == 2)       // 2 Kanji characters (8-bit count for V1..9)
+    assert(read_bits_from(d1, 12, 13) == 0x0d9f) // 点
+    assert(read_bits_from(d1, 25, 13) == 0x1aaa) // 茗
+
+    // V10 (10-bit char count) and V27 (12-bit char count)
+    let qr10 = qrcode.encode_segments_with_options(Array[qrcode.Segment]{ seg }, qrcode.EncodeOptions {
+        ec: qrcode.ErrorCorrection.low,
+        min_version: 10,
+        max_version: 10
+    }) ! { assert(false) return }
+    let d10 = deinterleave_and_verify_rs(extract_all_codewords(qr10), 4, 18)
+    assert(read_bits_from(d10, 0, 4) == 8)
+    assert(read_bits_from(d10, 4, 10) == 2)
+    assert(read_bits_from(d10, 14, 13) == 0x0d9f)
+
+    let qr27 = qrcode.encode_segments_with_options(Array[qrcode.Segment]{ seg }, qrcode.EncodeOptions {
+        ec: qrcode.ErrorCorrection.low,
+        min_version: 27,
+        max_version: 27
+    }) ! { assert(false) return }
+    let d27 = deinterleave_and_verify_rs(extract_all_codewords(qr27), 12, 30)
+    assert(read_bits_from(d27, 0, 4) == 8)
+    assert(read_bits_from(d27, 4, 12) == 2)
+    assert(read_bits_from(d27, 16, 13) == 0x0d9f)
+
+    // Boundary Shift JIS pairs: 0x8140, 0x9FFC, 0xE040, 0xEBBF
+    let bounds = [u8]{ 0x81, 0x40, 0x9f, 0xfc, 0xe0, 0x40, 0xeb, 0xbf }
+    let sb = qrcode.Segment.kanji(bounds) ! { assert(false) return }
+    assert(sb.data().length == 8)
+
+    // Invalid Kanji inputs throw SegmentError.invalid_kanji
+    let bad_odd = false
+    qrcode.Segment.kanji([u8]{ 0x93, 0x5f, 0xe4 }) ! {
+        assert(match E : bool { .invalid_kanji(_) => true default => false })
+        assert(E.to_string() == E.message)
+        bad_odd = true
+    }
+    assert(bad_odd)
+
+    let bad_pairs = Array[u8]{
+        0x80, 0x40, // lead < 0x81
+        0xa0, 0x40, // lead in gap 0xA0..0xDF
+        0xec, 0x40, // lead > 0xEB
+        0x81, 0x3f, // trail < 0x40
+        0x81, 0x7f, // trail == 0x7F
+        0x81, 0xfd, // trail > 0xFC
+        0xeb, 0xc0  // > 0xEBBF
+    }
+    let bi: uint = 0
+    while bi < bad_pairs.length {
+        let pair = [u8]{ bad_pairs[bi], bad_pairs[bi + 1] }
+        let failed = false
+        qrcode.Segment.kanji(pair) ! {
+            assert(match E : bool { .invalid_kanji(_) => true default => false })
+            failed = true
+        }
+        assert(failed)
+        bi += 2
+    }
+}
+
+test "Invalid mask returns Error.invalid_mask, encode accepts &[u8], and Encoder.reset()" {
+    let bad_mask = false
+    qrcode.encode_with_options("MASK", qrcode.EncodeOptions { mask: 8 }) ! {
+        assert(match E : bool { .invalid_mask(_) => true default => false })
+        assert(E.to_string() == E.message)
+        bad_mask = true
+    }
+    assert(bad_mask)
+
+    let raw = [u8]{ '1', '2', '3', '4', '5' }
+    let q_raw = qrcode.encode(raw) ! { assert(false) return }
+    let q_str = qrcode.encode("12345") ! { assert(false) return }
+    assert_qr_equal(q_raw, q_str)
+
+    let enc = qrcode.Encoder.new()
+    let big = enc.encode_version("RESET-TEST", 40, qrcode.ErrorCorrection.medium) ! { assert(false) return }
+    assert(big.version == 40)
+    enc.reset()
+    let small = enc.encode("HELLO WORLD", qrcode.ErrorCorrection.quartile) ! { assert(false) return }
+    let ref_small = qrcode.encode("HELLO WORLD", qrcode.ErrorCorrection.quartile) ! { assert(false) return }
+    assert_qr_equal(small, ref_small)
+}

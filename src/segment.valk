@@ -8,6 +8,8 @@ use valk.mem
     alphanumeric
     /// Arbitrary bytes / UTF-8 text (8 bits per byte).
     byte
+    /// Shift JIS double-byte Kanji characters (13 bits per 2-byte character).
+    kanji
     /// Extended Channel Interpretation (ECI) designator (`0..999999`), e.g. `26` for UTF-8.
     eci
 }
@@ -69,6 +71,27 @@ use valk.mem
             kind: SegmentKind.byte,
             eci_value: 0,
             _data: copy_bytes(data)
+        }
+    }
+
+    /// Creates a Kanji segment from Shift JIS double-byte pairs (`0x8140..0x9FFC` or
+    /// `0xE040..0xEBBF`, ISO/IEC 18004 Section 7.4.5). Throws `SegmentError.invalid_kanji`
+    /// on odd length or invalid pairs.
+    + static fn kanji(sjis_bytes: local &[u8]) SELF !SegmentError {
+        if (sjis_bytes.length & 1) != 0 {
+            throw .invalid_kanji("Kanji segment byte length must be even")
+        }
+        let i: uint = 0
+        while i < sjis_bytes.length {
+            if kanji_value(sjis_bytes[i], sjis_bytes[i + 1]) < 0 {
+                throw .invalid_kanji("Kanji segment contains invalid Shift JIS pair at byte index " + i)
+            }
+            i += 2
+        }
+        return SELF {
+            kind: SegmentKind.kanji,
+            eci_value: 0,
+            _data: copy_bytes(sjis_bytes)
         }
     }
 
@@ -134,6 +157,7 @@ fn copy_bytes(data: local &[u8]) mut &[u8] {
 fn segment_kind_to_mode(kind: SegmentKind) Mode {
     if kind == SegmentKind.numeric : return Mode.numeric
     if kind == SegmentKind.alphanumeric : return Mode.alphanumeric
+    if kind == SegmentKind.kanji : return Mode.kanji
     return Mode.byte
 }
 
@@ -152,9 +176,9 @@ fn segment_required_bits(seg: Segment, version: uint) ?uint {
     let mode = segment_kind_to_mode(seg.kind)
     let cc = char_count_bits(mode, version)
     let max_len = (1.to(uint) << cc) - 1
-    let len = seg._data.length
-    if len > max_len : return null
-    return 4 + cc + payload_bits(len, mode)
+    let char_count = mode == Mode.kanji ? (seg._data.length >> 1) : seg._data.length
+    if char_count > max_len : return null
+    return 4 + cc + payload_bits(char_count, mode)
 }
 
 // Returns total bits required for all `segments` at `version`, or `null` if any segment

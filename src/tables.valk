@@ -24,7 +24,7 @@ value MAX_QR_MODULES ((177 * 177).to(uint))
     high
 }
 
-/// Data encoding mode selected automatically for the input.
+/// Data encoding mode selected automatically for the input (or explicitly via `Segment`).
 + enum Mode {
     /// Decimal digits `0`-`9` (3.33 bits per digit).
     numeric
@@ -32,10 +32,12 @@ value MAX_QR_MODULES ((177 * 177).to(uint))
     alphanumeric
     /// Arbitrary bytes / UTF-8 text (8 bits per byte).
     byte
+    /// Shift JIS double-byte Kanji characters (13 bits per 2-byte character).
+    kanji
 }
 
 // ISO/IEC 18004 Table 9: Error correction codewords per block, 4 levels (L, M, Q, H) x 40 versions.
-global ECC_CODEWORDS_PER_BLOCK: [u8 x 160] ({
+@shared ECC_CODEWORDS_PER_BLOCK: [u8 x 160] (.{
     // L (versions 1..40)
     7, 10, 15, 20, 26, 18, 20, 24, 30, 18,
     20, 24, 26, 30, 22, 24, 28, 30, 28, 28,
@@ -59,7 +61,7 @@ global ECC_CODEWORDS_PER_BLOCK: [u8 x 160] ({
 })
 
 // ISO/IEC 18004 Table 9: Total number of error correction blocks, 4 levels (L, M, Q, H) x 40 versions.
-global NUM_EC_BLOCKS: [u8 x 160] ({
+@shared NUM_EC_BLOCKS: [u8 x 160] (.{
     // L (versions 1..40)
     1, 1, 1, 1, 1, 2, 2, 2, 2, 4,
     4, 4, 4, 4, 6, 6, 6, 6, 7, 8,
@@ -107,6 +109,7 @@ fn ec_format_bits(ec: ErrorCorrection) u32 {
 fn mode_indicator(mode: Mode) uint {
     if mode == Mode.numeric : return 1
     if mode == Mode.alphanumeric : return 2
+    if mode == Mode.kanji : return 8
     return 4
 }
 
@@ -114,15 +117,18 @@ fn char_count_bits(mode: Mode, version: uint) uint {
     if version <= 9 {
         if mode == Mode.numeric : return 10
         if mode == Mode.alphanumeric : return 9
+        if mode == Mode.kanji : return 8
         return 8
     }
     if version <= 26 {
         if mode == Mode.numeric : return 12
         if mode == Mode.alphanumeric : return 11
+        if mode == Mode.kanji : return 10
         return 16
     }
     if mode == Mode.numeric : return 14
     if mode == Mode.alphanumeric : return 13
+    if mode == Mode.kanji : return 12
     return 16
 }
 
@@ -206,18 +212,39 @@ fn version_info_bits(version: uint) u32 {
     return (v << 12) | rem
 }
 
+@shared ALNUM_TABLE: [i8 x 256] (.{
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    36, -1, -1, -1, 37, 38, -1, -1, -1, -1, 39, 40, -1, 41, 42, 43,
+     0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 44, -1, -1, -1, -1, -1,
+    -1, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+    25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1
+})
+
 // Returns 0..44 for valid QR alphanumeric bytes, or -1 otherwise.
 fn alphanumeric_value(b: u8) int {
-    if b >= '0' && b <= '9' : return (b - '0').to(int)
-    if b >= 'A' && b <= 'Z' : return (b - 'A').to(int) + 10
-    if b == ' ' : return 36
-    if b == '$' : return 37
-    if b == '%' : return 38
-    if b == '*' : return 39
-    if b == '+' : return 40
-    if b == '-' : return 41
-    if b == '.' : return 42
-    if b == '/' : return 43
-    if b == ':' : return 44
+    return ALNUM_TABLE[b].to(int)
+}
+
+// Returns 0..8191 13-bit Kanji value for valid ISO/IEC 18004 Shift JIS pair, or -1 otherwise.
+fn kanji_value(hi: u8, lo: u8) int {
+    if lo < 0x40 || lo > 0xfc || lo == 0x7f : return -1
+    if hi >= 0x81 && hi <= 0x9f {
+        return (hi - 0x81).to(int) * 0xc0 + (lo - 0x40).to(int)
+    }
+    if hi >= 0xe0 && hi <= 0xeb {
+        if hi == 0xeb && lo > 0xbf : return -1
+        return (hi - 0xc1).to(int) * 0xc0 + (lo - 0x40).to(int)
+    }
     return -1
 }
