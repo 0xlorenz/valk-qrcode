@@ -1,0 +1,453 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Step-by-Step Guide — valk-qrcode</title>
+  <meta name="description" content="Learn valk-qrcode step by step: encoding, SVG & PNG export, custom colors and shapes, payload builders, error correction, terminal output, and zero-copy batch encoding." />
+  <link rel="stylesheet" href="assets/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-left">
+        <button class="menu-toggle" aria-label="Toggle sidebar">☰</button>
+        <a href="index.html" class="brand">
+          <span class="brand-mark">QR</span>
+          <span>valk-qrcode</span>
+          <span class="brand-ver">v0.3</span>
+        </a>
+      </div>
+      <nav class="topbar-nav">
+        <a href="index.html">Overview</a>
+        <a href="tutorial.html" class="active">Tutorial</a>
+        <a href="gallery.html">Gallery</a>
+        <a href="https://github.com/0xlorenz/valk-qrcode" class="hide-xs" target="_blank" rel="noopener">GitHub ↗</a>
+      </nav>
+    </div>
+  </header>
+
+  <div class="shell">
+    <aside class="sidebar" aria-label="Documentation navigation">
+      <div class="nav-group">
+        <div class="nav-group-title">Start Here</div>
+        <a href="index.html">Overview &amp; Install</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Step-by-Step Guide</div>
+        <a href="#setup" class="active"><span class="step-n">0</span> Project Setup</a>
+        <a href="#step-1"><span class="step-n">1</span> First QR Code</a>
+        <a href="#step-2"><span class="step-n">2</span> Exporting SVG &amp; PNG</a>
+        <a href="#step-3"><span class="step-n">3</span> Styling &amp; Quiet Zones</a>
+        <a href="#step-4"><span class="step-n">4</span> Payload Builders</a>
+        <a href="#step-5"><span class="step-n">5</span> Error Correction &amp; Modes</a>
+        <a href="#step-6"><span class="step-n">6</span> Terminal UTF-8 Output</a>
+        <a href="#batch"><span class="step-n">7</span> Zero-Copy Batch API</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Output Gallery</div>
+        <a href="gallery.html#svg-square">Square SVG</a>
+        <a href="gallery.html#svg-rounded">Rounded &amp; Custom Color</a>
+        <a href="gallery.html#svg-dots">Dot Matrix SVG</a>
+        <a href="gallery.html#png-basic">1-Bit Grayscale PNG</a>
+        <a href="gallery.html#png-colored">Indexed Colored PNG</a>
+        <a href="gallery.html#payload-wifi">Wi-Fi Credentials</a>
+        <a href="gallery.html#payload-vcard">vCard 3.0 Contact</a>
+        <a href="gallery.html#payload-totp">TOTP Authenticator</a>
+        <a href="gallery.html#ecc-high">High ECC (Level H)</a>
+        <a href="gallery.html#terminal">Terminal UTF-8 Output</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Reference</div>
+        <a href="https://github.com/0xlorenz/valk-qrcode/blob/main/docs/api.md" target="_blank" rel="noopener">API Reference ↗</a>
+        <a href="https://github.com/0xlorenz/valk-qrcode" target="_blank" rel="noopener">GitHub Repo ↗</a>
+      </div>
+    </aside>
+
+    <main class="content">
+      <div class="prose">
+        <div class="doc-head">
+          <div class="doc-kicker">STEP-BY-STEP GUIDE</div>
+          <h1>Generating QR Codes in Pure Valk</h1>
+          <p>
+            Follow Steps 0 through 7 in order. Every output image below was generated directly by
+            <code>valk-qrcode</code> from the exact code shown beside it.
+          </p>
+        </div>
+
+        <!-- STEP 0 -->
+        <section id="setup" class="doc-section">
+          <span class="step-label">STEP 0</span>
+          <div class="section-heading">
+            <h2>Project Setup</h2>
+          </div>
+          <p>Create a new project folder, install <code>valk-qrcode</code>, and run your program whenever you edit <code>main.valk</code>:</p>
+
+          <div class="cmd-row">
+            <span class="cmd-text"><span class="prompt">$</span>mkdir qr-demo &amp;&amp; cd qr-demo &amp;&amp; vman install github.com/0xlorenz/valk-qrcode</span>
+            <button type="button" class="copy-btn" data-copy="mkdir qr-demo && cd qr-demo && vman install github.com/0xlorenz/valk-qrcode">Copy</button>
+          </div>
+
+          <div class="cmd-row">
+            <span class="cmd-text"><span class="prompt">$</span>valk build . --run</span>
+            <button type="button" class="copy-btn" data-copy="valk build . --run">Copy</button>
+          </div>
+        </section>
+
+        <!-- STEP 1 -->
+        <section id="step-1" class="doc-section">
+          <span class="step-label">STEP 1</span>
+          <div class="section-heading">
+            <h2>Your First QR Code</h2>
+          </div>
+          <p>
+            Call <code>qrcode.encode(data, ec)</code> to encode any text or byte slice. It automatically picks the most compact
+            ISO/IEC 18004 mode (Numeric, Alphanumeric, or Byte), the smallest fitting symbol version (1&ndash;40), and the optimal mask pattern (0&ndash;7).
+          </p>
+
+          <figure class="term-figure">
+            <div class="term-frame qr-stage">
+              <img src="images/qr-basic.svg" alt="Basic Version 2 QR code for https://valk-lang.dev" />
+            </div>
+            <figcaption class="term-caption">
+              <span><code>https://valk-lang.dev</code> &mdash; Version 2 (25&times;25 modules, ECC Medium, mask 2)</span>
+              <span>Click to zoom</span>
+            </figcaption>
+          </figure>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>main.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">use qrcode
+
+fn main() {
+    let qr = qrcode.encode("https://valk-lang.dev", qrcode.ErrorCorrection.medium) ! panic(E.message)
+
+    println("Version: " + qr.version)
+    println("Modules: " + qr.size + "x" + qr.size)
+    println("Mask:    " + qr.mask)
+
+    // Inspect individual modules (true = dark, false = light)
+    assert(qr.at(0, 0) == true)
+}</code></pre>
+          </div>
+        </section>
+
+        <!-- STEP 2 -->
+        <section id="step-2" class="doc-section">
+          <span class="step-label">STEP 2</span>
+          <div class="section-heading">
+            <h2>Exporting SVG &amp; PNG</h2>
+          </div>
+          <p>
+            <code>valk-qrcode</code> includes built-in SVG and 1-bit PNG encoders (using <code>valk.compress</code>) with no image libraries required.
+            You can return strings in memory via <code>to_svg()</code> / <code>to_png()</code> or write straight to disk with <code>write_svg_file()</code> and <code>write_png_file()</code>.
+          </p>
+
+          <figure class="term-figure">
+            <div class="term-frame qr-stage">
+              <img src="images/qr-png-basic.png" alt="1-bit grayscale PNG QR code (264x264 px, 289 bytes)" loading="lazy" />
+            </div>
+            <figcaption class="term-caption">
+              <span>1-bit grayscale PNG: 264&times;264 px in just 289 bytes</span>
+              <span>Click to zoom</span>
+            </figcaption>
+          </figure>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>Writing SVG and PNG files</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">use qrcode
+
+fn main() {
+    let qr = qrcode.encode("https://valk-lang.dev", qrcode.ErrorCorrection.medium) ! panic(E.message)
+
+    // Compact single-&lt;path&gt; SVG (run-merged with shape-rendering="crispEdges")
+    qr.write_svg_file("qr.svg", qrcode.SvgOptions {
+        module_size: 8,
+        quiet_zone: 4
+    }) ! panic(E.message)
+
+    // Valid 1-bit grayscale PNG (color type 0)
+    qr.write_png_file("qr.png", qrcode.PngOptions {
+        scale: 8,
+        quiet_zone: 4
+    }) ! panic(E.message)
+
+    // Or obtain raw in-memory strings for HTTP responses
+    let svg_str = qr.to_svg()
+    let png_bytes = qr.to_png(8, 4)
+    println("SVG: " + svg_str.bytes + " bytes, PNG: " + png_bytes.bytes + " bytes")
+}</code></pre>
+          </div>
+        </section>
+
+        <!-- STEP 3 -->
+        <section id="step-3" class="doc-section">
+          <span class="step-label">STEP 3</span>
+          <div class="section-heading">
+            <h2>Custom Styling, Shapes &amp; Quiet Zones</h2>
+          </div>
+          <p>
+            Customize module geometry in SVG with <code>SvgShape.square</code>, <code>SvgShape.rounded</code> (with configurable <code>corner_radius</code>),
+            or <code>SvgShape.dot</code>, and set brand colors or transparent backgrounds (<code>light: null</code> in SVG, <code>Color.transparent()</code> in PNG).
+          </p>
+
+          <figure class="term-figure">
+            <div class="term-frame qr-stage">
+              <img src="images/qr-styled.svg" alt="Rounded indigo QR code styled with SvgShape.rounded and #3b5bdb on #f1f5ff" loading="lazy" />
+            </div>
+            <figcaption class="term-caption">
+              <span><code>SvgShape.rounded</code> (<code>corner_radius: 0.35</code>) &mdash; <code>#3b5bdb</code> on <code>#f1f5ff</code></span>
+              <span>Click to zoom</span>
+            </figcaption>
+          </figure>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>Styled SVG &amp; indexed custom-color PNG</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">use qrcode
+
+fn main() {
+    let qr = qrcode.encode("https://valk-lang.dev", qrcode.ErrorCorrection.medium) ! panic(E.message)
+
+    // Rounded SVG with custom palette and standard 4-module quiet zone
+    qr.write_svg_file("qr-styled.svg", qrcode.SvgOptions {
+        module_size: 8,
+        quiet_zone: 4,
+        dark: "#3b5bdb",
+        light: "#f1f5ff",
+        shape: qrcode.SvgShape.rounded,
+        corner_radius: 0.35
+    }) ! panic(E.message)
+
+    // Custom RGB PNG (emits a compact 1-bit indexed PNG with PLTE chunk)
+    qr.write_png_file("qr-indigo.png", qrcode.PngOptions {
+        scale: 8,
+        quiet_zone: 4,
+        dark: qrcode.Color.rgb(49, 46, 129),
+        light: qrcode.Color.rgb(238, 242, 255)
+    }) ! panic(E.message)
+}</code></pre>
+          </div>
+
+          <div class="note">
+            <strong>Scannability tip:</strong> Keep <code>quiet_zone</code> at <code>4</code> modules (ISO recommendation) and preserve high contrast between dark modules and the light background.
+          </div>
+        </section>
+
+        <!-- STEP 4 -->
+        <section id="step-4" class="doc-section">
+          <span class="step-label">STEP 4</span>
+          <div class="section-heading">
+            <h2>Payload Builders (Wi-Fi, vCard, TOTP &amp; more)</h2>
+          </div>
+          <p>
+            Instead of hand-escaping special characters, use built-in helpers for Wi-Fi networks, RFC 2426 vCard 3.0 contacts,
+            <code>otpauth://totp/</code> 2FA secrets, URLs, <code>mailto:</code>, <code>tel:</code>, <code>SMSTO:</code>, and RFC 5870 <code>geo:</code> URIs.
+          </p>
+
+          <figure class="term-figure">
+            <div class="term-frame qr-stage">
+              <img src="images/qr-wifi.svg" alt="Wi-Fi QR code generated with qrcode.wifi_payload" loading="lazy" />
+            </div>
+            <figcaption class="term-caption">
+              <span><code>wifi_payload("ValkStudio", "pure-valk-012", .wpa)</code> &mdash; scan to join Wi-Fi</span>
+              <span>Click to zoom</span>
+            </figcaption>
+          </figure>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>Wi-Fi, vCard 3.0, and TOTP payloads</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">use qrcode
+
+fn main() {
+    // 1. Wi-Fi credentials (auto-escapes \, ;, ,, ", :)
+    let wifi = qrcode.wifi_payload("ValkStudio", "pure-valk-012", qrcode.WifiEncryption.wpa)
+    let qr_wifi = qrcode.encode(wifi, qrcode.ErrorCorrection.medium) ! panic(E.message)
+    qr_wifi.write_svg_file("wifi.svg", qrcode.SvgOptions {
+        shape: qrcode.SvgShape.rounded,
+        dark: "#1e293b",
+        light: "#ffffff"
+    }) ! panic(E.message)
+
+    // 2. Contact card (vCard 3.0)
+    let card = qrcode.vcard_payload(qrcode.VCard {
+        first_name: "Ada",
+        last_name: "Lovelace",
+        organization: "Valk Labs",
+        title: "Compiler Engineer",
+        email: "ada@valk-lang.dev",
+        url: "https://valk-lang.dev"
+    })
+    let qr_card = qrcode.encode(card) ! panic(E.message)
+    qr_card.write_svg_file("vcard.svg") ! panic(E.message)
+
+    // 3. TOTP 2FA authenticator URI (otpauth://totp/...)
+    let totp = qrcode.totp_payload("JBSWY3DPEHPK3PXP", "dev@valk-lang.dev", "Valk Cloud")
+    let qr_totp = qrcode.encode(totp) ! panic(E.message)
+    qr_totp.write_svg_file("totp.svg") ! panic(E.message)
+}</code></pre>
+          </div>
+        </section>
+
+        <!-- STEP 5 -->
+        <section id="step-5" class="doc-section">
+          <span class="step-label">STEP 5</span>
+          <div class="section-heading">
+            <h2>Error Correction, Boosting &amp; Optimal Segments</h2>
+          </div>
+          <p>
+            Choose from four ISO error correction levels: <code>low</code> (~7%), <code>medium</code> (~15%), <code>quartile</code> (~25%), and <code>high</code> (~30%).
+            Enable <code>optimize_segments: true</code> for exact O(n) DP mixed-mode splitting, and <code>boost_ecc: true</code> to automatically upgrade ECC whenever extra space remains in the chosen version.
+          </p>
+
+          <figure class="term-figure">
+            <div class="term-frame qr-stage">
+              <img src="images/qr-ecc-high.svg" alt="Dense Version 10 QR code encoded at ErrorCorrection.high (~30% recovery)" loading="lazy" />
+            </div>
+            <figcaption class="term-caption">
+              <span>High error correction (<code>ErrorCorrection.high</code>, ~30% recovery) &mdash; Version 10 (57&times;57 modules)</span>
+              <span>Click to zoom</span>
+            </figcaption>
+          </figure>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>EncodeOptions &amp; explicit Segments</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">use qrcode
+
+fn main() {
+    let payload = "https://github.com/0xlorenz/valk-qrcode — Pure-Valk ISO/IEC 18004 QR Code Generator (ECC Level H, ~30% recovery)"
+
+    // High resilience + DP mixed-mode segmentation
+    let qr = qrcode.encode_with_options(payload, qrcode.EncodeOptions {
+        ec: qrcode.ErrorCorrection.high,
+        optimize_segments: true
+    }) ! panic(E.message)
+
+    qr.write_svg_file("qr-ecc-high.svg", qrcode.SvgOptions { module_size: 6, quiet_zone: 4 }) ! panic(E.message)
+
+    // Or assemble explicit validated segments (e.g. UTF-8 ECI + Numeric + Byte)
+    let segs = Array[qrcode.Segment]{
+        qrcode.Segment.utf8_eci(),
+        qrcode.Segment.numeric("20260001") ! panic(E.message),
+        qrcode.Segment.byte("—valk")
+    }
+    let custom = qrcode.encode_segments(segs, qrcode.ErrorCorrection.quartile) ! panic(E.message)
+    println("Custom multi-segment version: " + custom.version)
+}</code></pre>
+          </div>
+        </section>
+
+        <!-- STEP 6 -->
+        <section id="step-6" class="doc-section">
+          <span class="step-label">STEP 6</span>
+          <div class="section-heading">
+            <h2>Terminal UTF-8 Output</h2>
+          </div>
+          <p>
+            <code>qr.to_terminal()</code> packs two module rows per terminal line using UTF-8 half-block glyphs (<code>▀</code>, <code>▄</code>, <code>█</code>, space) so QR codes render square and scannable in CLI tools.
+            Set <code>invert: true</code> on dark terminals or <code>ansi: true</code> to force explicit black-on-white ANSI contrast regardless of theme.
+          </p>
+
+          <figure class="term-figure">
+            <div class="term-frame term-narrow">
+              <img src="images/qr-terminal.svg" alt="Terminal output preview of qr.to_terminal with UTF-8 half-block characters" loading="lazy" />
+            </div>
+            <figcaption class="term-caption">
+              <span>Output of <code>qr.to_terminal(TerminalOptions { quiet_zone: 2, invert: true })</code></span>
+              <span>Click to zoom</span>
+            </figcaption>
+          </figure>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>Terminal &amp; plain ASCII rendering</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">use qrcode
+
+fn main() {
+    let qr = qrcode.encode("https://valk-lang.dev", qrcode.ErrorCorrection.medium) ! panic(E.message)
+
+    // Dark-background terminal (bright quiet zone for phone cameras)
+    print(qr.to_terminal(qrcode.TerminalOptions { quiet_zone: 2, invert: true }))
+
+    // Theme-independent explicit ANSI black-on-white
+    print(qr.to_terminal(qrcode.TerminalOptions { quiet_zone: 2, ansi: true }))
+
+    // Plain ASCII fallback for logs or emails
+    print(qr.to_ascii(2, "##", "  "))
+}</code></pre>
+          </div>
+        </section>
+
+        <!-- STEP 7 -->
+        <section id="batch" class="doc-section">
+          <span class="step-label">STEP 7</span>
+          <div class="section-heading">
+            <h2>Zero-Copy Batch Encoding &amp; Pixel Buffers</h2>
+          </div>
+          <p>
+            For high-throughput HTTP servers or batch label generators, reuse an <code>Encoder</code> workspace with <code>encode_reuse()</code>
+            and stream directly into a preallocated <code>ByteBuffer</code> or <code>io.Writer</code> &mdash; achieving zero heap allocations per QR code after warmup.
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>Zero-allocation batch pipeline</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">use qrcode
+
+fn render_batch(urls: Array[String]) {
+    let enc = qrcode.Encoder.new()
+    let svg_buf = ByteBuffer.new(4096)
+
+    each urls as url {
+        let qr = enc.encode_reuse(url, qrcode.EncodeOptions {
+            ec: qrcode.ErrorCorrection.medium,
+            boost_ecc: true,
+            optimize_segments: true
+        }) ! continue
+
+        svg_buf.clear()
+        qr.write_svg(svg_buf) ! continue
+
+        // Zero-copy read-only module grid view: qr.modules() or qr.row(y)
+        let first_row = qr.row(0)
+        assert(first_row.length == qr.size)
+    }
+}</code></pre>
+          </div>
+
+          <div class="page-pager">
+            <a href="index.html" class="pager-link">
+              <span class="pager-dir">&larr; Previous</span>
+              <span class="pager-title">Overview &amp; Install</span>
+            </a>
+            <a href="gallery.html" class="pager-link next">
+              <span class="pager-dir">Next &rarr;</span>
+              <span class="pager-title">Output Format &amp; Style Gallery</span>
+            </a>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>

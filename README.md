@@ -1,24 +1,23 @@
 # valk-qrcode
 
-Pure-[Valk](https://valk-lang.dev) QR code generator implementing ISO/IEC 18004 (versions 1–40,
-error correction levels L/M/Q/H, Numeric/Alphanumeric/Byte/Kanji/ECI modes), with payload builders
-(Wi-Fi, vCard, URL, mailto, tel, SMS, Geo, TOTP `otpauth://`) and built-in SVG (square/rounded/dot),
-PNG (grayscale, custom RGB, and transparent indexed), ANSI/UTF-8 terminal, ASCII, and raw RGBA/pixel
-renderers. Zero external dependencies and zero `@unsafe` code.
+Generate standards-compliant ISO/IEC 18004 QR codes in pure Valk — SVG, PNG, UTF-8 terminal, raw pixels, and payload builders with zero external dependencies and zero `@unsafe` code.
 
-Requires Valk 0.12.0 or newer.
+**[Documentation](https://0xlorenz.github.io/valk-qrcode/) · [Step-by-Step Guide](https://0xlorenz.github.io/valk-qrcode/tutorial.html) · [Examples](https://0xlorenz.github.io/valk-qrcode/gallery.html) · [API Reference](docs/api.md)**
+
+![valk-qrcode output showcase](site/images/qr-showcase.svg)
 
 ## Install
 
-```
+Requires Valk 0.12.0 or newer.
+
+```sh
 vman install github.com/0xlorenz/valk-qrcode
 ```
 
-## Quick Start
+## Quick start
 
 ```rust
 use qrcode
-use valk.fs
 
 fn main() {
     let qr = qrcode.encode("https://valk-lang.dev", qrcode.ErrorCorrection.medium) ! panic(E.message)
@@ -26,100 +25,45 @@ fn main() {
     // Print directly to the terminal (scannable with a phone camera)
     print(qr.to_terminal(qrcode.TerminalOptions { quiet_zone: 2, invert: true }))
 
-    // Write crisp SVG and 1-bit PNG files with no extra dependencies
-    fs.write("qr.svg", qr.to_svg()) ! panic("Cannot write qr.svg")
-    fs.write("qr.png", qr.to_png(8, 4)) ! panic("Cannot write qr.png")
+    // Save crisp SVG and 1-bit PNG files with no extra dependencies
+    qr.write_svg_file("qr.svg", qrcode.SvgOptions {
+        module_size: 8,
+        quiet_zone: 4,
+        dark: "#3b5bdb",
+        light: "#f1f5ff",
+        shape: qrcode.SvgShape.rounded
+    }) ! panic(E.message)
+
+    qr.write_png_file("qr.png", qrcode.PngOptions {
+        scale: 8,
+        quiet_zone: 4
+    }) ! panic(E.message)
 }
 ```
 
-![QR code for https://valk-lang.dev](docs/valk-lang-qr.png)
+Want a full walkthrough of SVG shapes, custom PNG palettes, payload builders, and terminal rendering? Follow the **[Step-by-Step Guide](https://0xlorenz.github.io/valk-qrcode/tutorial.html)**.
 
-## Simple API
+## Highlights
 
-### Encoding
+- **Complete ISO/IEC 18004 support** — Versions 1–40, error correction levels `low` / `medium` / `quartile` / `high`, automatic ECC boosting, and Numeric, Alphanumeric, Byte, Kanji, and ECI modes.
+- **Optimal mixed-mode encoding** — `encode_optimal()` uses O(n) dynamic programming to split mixed inputs into minimal-bit segments, reducing symbol size on URLs, tokens, and invoices.
+- **Crisp SVG & native 1-bit PNG** — Single-`<path>` SVG with `square`, `rounded`, and `dot` shapes plus transparent backgrounds; built-in 1-bit grayscale and indexed custom-RGB/alpha PNG output via `valk.compress`. See the **[Examples Gallery](https://0xlorenz.github.io/valk-qrcode/gallery.html)**.
+- **Scannable terminal & raw pixel output** — Half-block UTF-8 (`to_terminal`), ANSI high-contrast contrast mode, plain ASCII, and 1/3/4-channel raw pixel framebuffers (`to_pixels`, `to_rgba`).
+- **Built-in payload builders** — Ready-to-scan helpers for `wifi_payload`, `vcard_payload` (RFC 2426), `totp_payload` (`otpauth://`), `url_payload`, `mailto_payload`, `tel_payload`, `sms_payload`, and `geo_payload`.
+- **Safe by design** — Zero `@unsafe` code, O(1) oversized-input rejection, and overflow-checked renderer limits (`MAX_IMAGE_DIMENSION`, `MAX_PIXEL_BUFFER_BYTES`, `MAX_SVG_DIMENSION`, `MAX_TEXT_RENDER_DIM`).
 
-- `qrcode.encode(data, ec)` encodes text or raw bytes (`local &[u8]`), automatically choosing the
-  most compact single ISO/IEC 18004 mode (Numeric, Alphanumeric, or Byte) and the smallest version
-  (1–40) that fits.
-- `qrcode.encode_bytes(data, ec)` alias for `encode` accepting `local &[u8]`.
-- `qrcode.encode_version(data, version, ec)` encodes into an explicit version (`1..40`).
-- `qrcode.encode_optimal(data, ec)` uses exact O(n) dynamic programming to split mixed inputs into
-  bit-optimal Numeric, Alphanumeric, and Byte segments (reducing symbol version on mixed URLs,
-  tokens, or invoices).
-- `qrcode.encode_with_options(data, EncodeOptions { ... })` supports:
-  - `ec`: minimum error correction level (`low`, `medium`, `quartile`, `high`)
-  - `boost_ecc`: automatically upgrade `L -> M -> Q -> H` when the payload still fits in the same version
-  - `min_version` / `max_version`: constrain symbol version (`1..40`)
-  - `mask`: optional explicit mask (`0..7`) to skip the 8-mask evaluation pass
-  - `optimize_segments`: enable DP mixed-mode segmentation
-  - `eci_utf8`: prepend an ECI 26 (`ECI_UTF8`) UTF-8 assignment header
-- `qrcode.encode_segments(segments, ec)` / `qrcode.encode_segments_with_options(segments, options)`
-  encode explicit validated `Segment` lists (`Segment.numeric`, `Segment.alphanumeric`,
-  `Segment.byte`, `Segment.kanji`, `Segment.eci`, `Segment.utf8_eci`, and `Segment.optimize`).
+<details>
+<summary><strong>High-performance &amp; zero-copy APIs</strong></summary>
 
-### Payload Builders
+For batch generation, streaming servers, and tight frame loops, `valk-qrcode` provides reusable workspaces and zero-allocation renderers:
 
-- `qrcode.wifi_payload(ssid, password, encryption, hidden)` — standard `WIFI:T:...;S:...;P:...;;`
-- `qrcode.vcard_payload(VCard { ... })` — RFC 2426 vCard 3.0 contact card
-- `qrcode.url_payload(url)` — trims whitespace and adds `https://` when no scheme is present
-- `qrcode.mailto_payload(address, subject, body, cc, bcc)` — URL-encoded `mailto:` URI
-- `qrcode.tel_payload(phone)` — normalized `tel:` URI
-- `qrcode.sms_payload(phone, body)` — `SMSTO:` payload
-- `qrcode.geo_payload(latitude, longitude, altitude, query)` — RFC 5870 `geo:` URI
-- `qrcode.totp_payload(secret, account, issuer, algorithm, digits, period)` — `otpauth://totp/...` URI
-
-Four error correction levels are available via `qrcode.ErrorCorrection`:
-- `low` (~7% recovery, up to 7,089 digits / 4,296 alphanumeric / 2,953 bytes)
-- `medium` (~15% recovery, default)
-- `quartile` (~25% recovery)
-- `high` (~30% recovery)
-
-### Rendering
-
-- **SVG**: `qr.to_svg(SvgOptions { module_size: 8, quiet_zone: 4, dark: "#000000", light: "#ffffff", shape: SvgShape.square })`
-  emits a compact single-`<path>` SVG with XML-escaped attributes, supporting `SvgShape.square`
-  (run-merged with `shape-rendering="crispEdges"`), `SvgShape.rounded` (configurable `corner_radius`),
-  and `SvgShape.dot`. Pass `light: null` or `light: ""` for a transparent background. Use
-  `qr.write_svg_file(path, opts)` to save directly to disk.
-- **PNG**: `qr.to_png(scale, quiet_zone)` emits a valid 1-bit grayscale PNG using `valk.compress`
-  directly. Use `qr.to_png_with(PngOptions { scale: 8, quiet_zone: 4, dark: Color.rgb(15, 23, 42), light: Color.transparent() })`
-  for custom RGB colors and transparent backgrounds (1-bit indexed PNG with `PLTE` and optional `tRNS`),
-  or `qr.write_png_file(path, opts)` to write directly to disk.
-- **Terminal**: `qr.to_terminal(TerminalOptions { quiet_zone: 2, invert: false, ansi: false })` packs
-  two module rows per line using UTF-8 half-block characters (`▀`, `▄`, `█`, ` `). Set `invert: true`
-  on dark-background terminals or `ansi: true` for explicit ANSI black-on-white contrast.
-- **ASCII**: `qr.to_ascii(quiet_zone, dark, light)` renders plain text (defaults to `"##"` / `"  "`).
-- **Raw pixels / RGBA**: `qr.to_rgba(scale, quiet_zone, dark, light)` and `qr.to_pixels(scale, quiet_zone, channels)`
-  return 8-bit pixel buffers (`1` grayscale, `3` RGB, or `4` RGBA) of size `qr.image_size(scale, quiet_zone)`
-  squared. Use `qr.to_pixels_with(PixelOptions { ... })` for custom RGBA foreground/background colors.
-- **Direct module inspection**: `qr.version`, `qr.size`, `qr.ec`, `qr.mask`, `qr.mode`, and
-  `qr.at(x, y)`.
-
-## High-Performance & Zero-Copy API
-
-For batch generation, streaming servers, and tight frame loops, `valk-qrcode` provides a second
-safe API tier that eliminates per-call scratch allocations while enforcing the same checked
-arithmetic and dimension limits:
-
-- **Reusable `Encoder` workspace**:
-  - `let enc = qrcode.Encoder.new()` reuses internal codeword, GF(256) Reed-Solomon, function-pattern,
-    and DP segmentation scratch buffers across `enc.encode`, `enc.encode_bytes`, `enc.encode_version`,
-    `enc.encode_with_options`, `enc.encode_optimal`, and `enc.encode_segments`.
-  - `enc.encode_reuse(data, options)` and `enc.encode_segments_reuse(segments, options)` also reuse
-    the internal module buffer for **zero heap allocations after warmup** (valid until the next
-    `*_reuse` call on the same `Encoder`). Call `enc.reset()` to release grown buffers.
-- **Zero-copy module grid views**:
-  - `qr.modules()` returns a read-only `&[u8]` slice of length `size * size` (`0` light, `1` dark).
-  - `qr.row(y)` returns a read-only `&[u8]` slice for row `y` (or empty if out of bounds).
-- **Buffer-reusing & streaming renderers** (all return bytes written and throw `RenderError` on
-  overflow, limit exceeded, invalid channels, small buffer, or I/O error):
-  - `io.Writer` streaming (with direct zero-copy `ByteBuffer` fast-path):
-    `qr.to_svg_into(writer, opts)`, `qr.to_png_into(writer, opts)`,
-    `qr.to_terminal_into(writer, opts)`, `qr.to_ascii_into(writer, qz, dark, light)`
-    (plus `write_*` / `write_*_into` aliases).
-  - Zero-allocation pixel framebuffers: `qr.checked_image_size(scale, qz)`,
-    `qr.pixel_buffer_size(scale, qz, channels)`, `qr.to_rgba_in(out, scale, qz, dark, light)`,
-    `qr.to_pixels_in(out, scale, qz, channels)`, `qr.to_pixels_with_in(out, opts)`.
+| Task | Ergonomic API | High-Performance / Zero-Copy API |
+| :--- | :--- | :--- |
+| Encoding | `qrcode.encode(data, ec)`, `qrcode.encode_optimal(data, ec)` | `Encoder.new()`, `enc.encode_reuse(data, opts)`, `enc.encode_segments_reuse(...)` |
+| Module inspection | `qr.at(x, y)` | `qr.modules()` (`&[u8]`), `qr.row(y)` (`&[u8]`) |
+| SVG & PNG | `qr.to_svg(opts)`, `qr.to_png(scale, qz)`, `qr.write_*_file(...)` | `qr.write_svg(buf, opts)`, `qr.to_svg_into(writer, opts)`, `qr.write_png(buf, opts)`, `qr.to_png_into(writer, opts)` |
+| Terminal & ASCII | `qr.to_terminal(opts)`, `qr.to_ascii(...)` | `qr.write_terminal(buf, opts)`, `qr.to_terminal_into(writer, opts)`, `qr.to_ascii_into(writer, ...)` |
+| Raw pixels / RGBA | `qr.to_pixels(scale, qz, ch)`, `qr.to_rgba(...)` | `qr.checked_image_size(...)`, `qr.pixel_buffer_size(...)`, `qr.to_pixels_in(out, ...)`, `qr.to_rgba_in(out, ...)` |
 
 ```rust
 use qrcode
@@ -137,27 +81,29 @@ fn render_batch(urls: Array[String]) {
 
         svg_buf.clear()
         qr.write_svg(svg_buf) ! continue
-        // Use svg_buf without reallocating per QR code
+        // Reuse svg_buf without reallocating per QR code
     }
 }
 ```
 
-## Safety & Errors
+</details>
 
-All renderers perform overflow-checked arithmetic and enforce safe DoS limits
-(`MAX_IMAGE_DIMENSION`, `MAX_PIXEL_BUFFER_BYTES`, `MAX_TEXT_RENDER_DIM`, `MAX_SVG_DIMENSION`),
-and encoders reject oversized inputs in O(1) before scanning.
+## Run the included example
 
-- `qrcode.Error`: `data_too_long(String)`, `invalid_version(String)`, `invalid_mask(String)`
-- `qrcode.SegmentError`: `invalid_numeric(String)`, `invalid_alphanumeric(String)`, `invalid_kanji(String)`, `invalid_eci(String)`
-- `qrcode.RenderError`: `dimensions_too_large(String)`, `invalid_channels(String)`,
-  `buffer_too_small(String)`, `io_error(String)`
+```sh
+make example
+```
 
 ## Development
 
-`make lint` checks the sources (`--deny-warnings`), `make test` runs the test suite, `make example`
-runs the example, and `make docs` regenerates [docs/api.md](docs/api.md) and
-[docs/api-full.md](docs/api-full.md).
+```sh
+make test         # Run the test suite
+make lint         # Lint with --deny-warnings
+make example      # Run the included terminal + SVG/PNG example
+make docs         # Regenerate docs/api.md and docs/api-full.md
+make site-images  # Regenerate docs SVG & PNG QR code assets
+make site-serve   # Preview docs locally at http://localhost:8000
+```
 
 ## License
 

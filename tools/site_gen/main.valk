@@ -1,0 +1,393 @@
+use qrcode
+use valk.fs
+
+fn extract_svg_inner(svg: String) String {
+    let open_end = svg.index_of(">") ! return ""
+    let close_start = svg.index_of("</svg>") ! return ""
+    let start = open_end + 1
+    if close_start <= start : return ""
+    return svg.view(start, close_start - start).to_string()
+}
+
+fn render_showcase_svg(
+    qr_basic: qrcode.QrCode,
+    svg_basic: String,
+    qr_styled: qrcode.QrCode,
+    svg_styled: String,
+    qr_wifi: qrcode.QrCode,
+    svg_wifi: String
+) String {
+    let out = ByteBuffer.new(16384)
+    out.write("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 880 310\" width=\"880\" height=\"310\">\n")
+    out.write("  <defs>\n")
+    out.write("    <clipPath id=\"clip-1\"><rect x=\"62\" y=\"36\" width=\"188\" height=\"188\" rx=\"10\"/></clipPath>\n")
+    out.write("    <clipPath id=\"clip-2\"><rect x=\"346\" y=\"36\" width=\"188\" height=\"188\" rx=\"10\"/></clipPath>\n")
+    out.write("    <clipPath id=\"clip-3\"><rect x=\"630\" y=\"36\" width=\"188\" height=\"188\" rx=\"10\"/></clipPath>\n")
+    out.write("  </defs>\n")
+    out.write("  <rect width=\"880\" height=\"310\" rx=\"14\" fill=\"#0f1117\"/>\n")
+    out.write("  <rect x=\"1\" y=\"1\" width=\"878\" height=\"308\" rx=\"13\" fill=\"none\" stroke=\"#232838\" stroke-width=\"1.5\"/>\n")
+
+    // Card 1: Square SVG (x=24, w=264, center=156)
+    out.write("  <rect x=\"24\" y=\"20\" width=\"264\" height=\"270\" rx=\"10\" fill=\"#161a24\" stroke=\"#232838\" stroke-width=\"1\"/>\n")
+    let vb1 = qr_basic.size + 8
+    out.write("  <g clip-path=\"url(#clip-1)\">\n")
+    out.write("    <svg x=\"62\" y=\"36\" width=\"188\" height=\"188\" viewBox=\"0 0 ")
+    out.write_uint_ascii(vb1)
+    out.write(" ")
+    out.write_uint_ascii(vb1)
+    out.write("\" shape-rendering=\"crispEdges\">")
+    out.write(extract_svg_inner(svg_basic))
+    out.write("</svg>\n")
+    out.write("  </g>\n")
+    out.write("  <text x=\"156\" y=\"251\" text-anchor=\"middle\" fill=\"#e6eaf4\" font-family=\"-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif\" font-size=\"14\" font-weight=\"600\">Crisp Square SVG</text>\n")
+    out.write("  <text x=\"156\" y=\"271\" text-anchor=\"middle\" fill=\"#8a94ad\" font-family=\"ui-monospace,SFMono-Regular,Menlo,Consolas,monospace\" font-size=\"11.5\">https://valk-lang.dev · V")
+    out.write_uint_ascii(qr_basic.version)
+    out.write(" · M</text>\n")
+
+    // Card 2: Rounded Tokyo Night / Indigo (x=308, w=264, center=440)
+    out.write("  <rect x=\"308\" y=\"20\" width=\"264\" height=\"270\" rx=\"10\" fill=\"#161a24\" stroke=\"#232838\" stroke-width=\"1\"/>\n")
+    let vb2 = qr_styled.size + 8
+    out.write("  <g clip-path=\"url(#clip-2)\">\n")
+    out.write("    <svg x=\"346\" y=\"36\" width=\"188\" height=\"188\" viewBox=\"0 0 ")
+    out.write_uint_ascii(vb2)
+    out.write(" ")
+    out.write_uint_ascii(vb2)
+    out.write("\">")
+    out.write(extract_svg_inner(svg_styled))
+    out.write("</svg>\n")
+    out.write("  </g>\n")
+    out.write("  <text x=\"440\" y=\"251\" text-anchor=\"middle\" fill=\"#e6eaf4\" font-family=\"-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif\" font-size=\"14\" font-weight=\"600\">Rounded · Custom Color</text>\n")
+    out.write("  <text x=\"440\" y=\"271\" text-anchor=\"middle\" fill=\"#8a94ad\" font-family=\"ui-monospace,SFMono-Regular,Menlo,Consolas,monospace\" font-size=\"11.5\">SvgShape.rounded · #3b5bdb</text>\n")
+
+    // Card 3: Wi-Fi Payload + Dot Matrix (x=592, w=264, center=724)
+    out.write("  <rect x=\"592\" y=\"20\" width=\"264\" height=\"270\" rx=\"10\" fill=\"#161a24\" stroke=\"#232838\" stroke-width=\"1\"/>\n")
+    let vb3 = qr_wifi.size + 8
+    out.write("  <g clip-path=\"url(#clip-3)\">\n")
+    out.write("    <svg x=\"630\" y=\"36\" width=\"188\" height=\"188\" viewBox=\"0 0 ")
+    out.write_uint_ascii(vb3)
+    out.write(" ")
+    out.write_uint_ascii(vb3)
+    out.write("\">")
+    out.write(extract_svg_inner(svg_wifi))
+    out.write("</svg>\n")
+    out.write("  </g>\n")
+    out.write("  <text x=\"724\" y=\"251\" text-anchor=\"middle\" fill=\"#e6eaf4\" font-family=\"-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif\" font-size=\"14\" font-weight=\"600\">Wi-Fi Payload · Dots</text>\n")
+    out.write("  <text x=\"724\" y=\"271\" text-anchor=\"middle\" fill=\"#8a94ad\" font-family=\"ui-monospace,SFMono-Regular,Menlo,Consolas,monospace\" font-size=\"11.5\">wifi_payload() · V")
+    out.write_uint_ascii(qr_wifi.version)
+    out.write(" · WPA</text>\n")
+
+    out.write("</svg>\n")
+    return out.into_string()
+}
+
+fn render_terminal_svg(qr: qrcode.QrCode, url: String) String {
+    let term_str = qr.to_terminal(qrcode.TerminalOptions { quiet_zone: 2, invert: true })
+    let lines = term_str.split("\n")
+
+    // Measure terminal lines (strip trailing empty element from final newline)
+    let row_count = lines.length
+    if row_count > 0 && lines[row_count - 1].bytes == 0 {
+        row_count -= 1
+    }
+
+    let cell_w: uint = 9
+    let cell_h: uint = 18
+    let half_h: uint = 9
+    let pad_x: uint = 24
+    let top_bar_h: uint = 38
+    let text_top: uint = top_bar_h + 26
+    let qr_y_start: uint = text_top + 66
+    let qr_h: uint = row_count * cell_h
+    let footer_y: uint = qr_y_start + qr_h + 28
+    let total_w: uint = 600
+    let total_h: uint = footer_y + 30
+
+    let out = ByteBuffer.new(32768)
+    out.write("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ")
+    out.write_uint_ascii(total_w)
+    out.write(" ")
+    out.write_uint_ascii(total_h)
+    out.write("\" width=\"")
+    out.write_uint_ascii(total_w)
+    out.write("\" height=\"")
+    out.write_uint_ascii(total_h)
+    out.write("\">\n")
+
+    // Terminal frame
+    out.write("  <rect width=\"")
+    out.write_uint_ascii(total_w)
+    out.write("\" height=\"")
+    out.write_uint_ascii(total_h)
+    out.write("\" rx=\"12\" fill=\"#11141c\"/>\n")
+    out.write("  <rect x=\"1\" y=\"1\" width=\"")
+    out.write_uint_ascii(total_w - 2)
+    out.write("\" height=\"")
+    out.write_uint_ascii(total_h - 2)
+    out.write("\" rx=\"11\" fill=\"none\" stroke=\"#232838\" stroke-width=\"1.5\"/>\n")
+
+    // Window chrome header
+    out.write("  <path d=\"M12 1 H588 Q599 1 599 12 V38 H1 V12 Q1 1 12 1 Z\" fill=\"#161a24\"/>\n")
+    out.write("  <line x1=\"1\" y1=\"38\" x2=\"599\" y2=\"38\" stroke=\"#232838\" stroke-width=\"1\"/>\n")
+    out.write("  <circle cx=\"20\" cy=\"19\" r=\"5.5\" fill=\"#f7768e\"/>\n")
+    out.write("  <circle cx=\"38\" cy=\"19\" r=\"5.5\" fill=\"#e0af68\"/>\n")
+    out.write("  <circle cx=\"56\" cy=\"19\" r=\"5.5\" fill=\"#9ece6a\"/>\n")
+    out.write("  <text x=\"308\" y=\"23\" text-anchor=\"middle\" fill=\"#66708a\" font-family=\"ui-monospace,SFMono-Regular,Menlo,Consolas,monospace\" font-size=\"12\">qr.to_terminal(TerminalOptions { quiet_zone: 2, invert: true })</text>\n")
+
+    // Prompt + metadata lines
+    let mono = "ui-monospace,SFMono-Regular,Menlo,Consolas,monospace"
+    out.write("  <text x=\"")
+    out.write_uint_ascii(pad_x)
+    out.write("\" y=\"")
+    out.write_uint_ascii(text_top)
+    out.write("\" font-family=\"" + mono + "\" font-size=\"13.5\"><tspan fill=\"#9ece6a\">$</tspan><tspan dx=\"8\" fill=\"#e6eaf4\">valk build ./example --run</tspan></text>\n")
+
+    out.write("  <text x=\"")
+    out.write_uint_ascii(pad_x)
+    out.write("\" y=\"")
+    out.write_uint_ascii(text_top + 24)
+    out.write("\" fill=\"#98a2ba\" font-family=\"" + mono + "\" font-size=\"13\">Encoded: <tspan fill=\"#7aa2f7\">")
+    out.write(url)
+    out.write("</tspan></text>\n")
+
+    out.write("  <text x=\"")
+    out.write_uint_ascii(pad_x)
+    out.write("\" y=\"")
+    out.write_uint_ascii(text_top + 44)
+    out.write("\" fill=\"#98a2ba\" font-family=\"" + mono + "\" font-size=\"13\">Version: ")
+    out.write_uint_ascii(qr.version)
+    out.write(" (")
+    out.write_uint_ascii(qr.size)
+    out.write("x")
+    out.write_uint_ascii(qr.size)
+    out.write(" modules, mask ")
+    out.write_uint_ascii(qr.mask.to(uint))
+    out.write(")</text>\n")
+
+    // Render exact half-block output from qr.to_terminal(...) as crisp geometric rects
+    // UTF-8 encodings:
+    //   ' ' (0x20)          -> empty
+    //   '▀' (0xE2 0x96 0x80) -> top half
+    //   '▄' (0xE2 0x96 0x84) -> bottom half
+    //   '█' (0xE2 0x96 0x88) -> full block
+    out.write("  <path fill=\"#e6eaf4\" shape-rendering=\"crispEdges\" d=\"")
+    let r: uint = 0
+    while r < row_count {
+        let line = lines[r]
+        let bytes = line.bytes
+        let i: uint = 0
+        let col: uint = 0
+        let y_top = qr_y_start + r * cell_h
+        let y_bot = y_top + half_h
+        while i < bytes {
+            let b0 = line[i]
+            if b0 == ' ' {
+                i += 1
+                col += 1
+            } else if b0 == 0xE2 && i + 2 < bytes && line[i + 1] == 0x96 {
+                let b2 = line[i + 2]
+                let x = pad_x + col * cell_w
+                if b2 == 0x88 {
+                    out.write("M")
+                    out.write_uint_ascii(x)
+                    out.write(" ")
+                    out.write_uint_ascii(y_top)
+                    out.write("h")
+                    out.write_uint_ascii(cell_w)
+                    out.write("v")
+                    out.write_uint_ascii(cell_h)
+                    out.write("h-")
+                    out.write_uint_ascii(cell_w)
+                    out.write("z")
+                } else if b2 == 0x80 {
+                    out.write("M")
+                    out.write_uint_ascii(x)
+                    out.write(" ")
+                    out.write_uint_ascii(y_top)
+                    out.write("h")
+                    out.write_uint_ascii(cell_w)
+                    out.write("v")
+                    out.write_uint_ascii(half_h)
+                    out.write("h-")
+                    out.write_uint_ascii(cell_w)
+                    out.write("z")
+                } else if b2 == 0x84 {
+                    out.write("M")
+                    out.write_uint_ascii(x)
+                    out.write(" ")
+                    out.write_uint_ascii(y_bot)
+                    out.write("h")
+                    out.write_uint_ascii(cell_w)
+                    out.write("v")
+                    out.write_uint_ascii(half_h)
+                    out.write("h-")
+                    out.write_uint_ascii(cell_w)
+                    out.write("z")
+                }
+                i += 3
+                col += 1
+            } else {
+                i += 1
+                col += 1
+            }
+        }
+        r += 1
+    }
+    out.write("\"/>\n")
+
+    // Footer output lines matching example/main.valk
+    let svg = qr.to_svg(qrcode.SvgOptions { module_size: 8, quiet_zone: 4 })
+    let png = qr.to_png(8, 4)
+    out.write("  <text x=\"")
+    out.write_uint_ascii(pad_x)
+    out.write("\" y=\"")
+    out.write_uint_ascii(footer_y)
+    out.write("\" fill=\"#98a2ba\" font-family=\"" + mono + "\" font-size=\"13\">SVG bytes: <tspan fill=\"#fab387\">")
+    out.write_uint_ascii(svg.bytes)
+    out.write("</tspan> · PNG bytes: <tspan fill=\"#fab387\">")
+    out.write_uint_ascii(png.bytes)
+    out.write("</tspan> (")
+    out.write_uint_ascii(qr.image_size(8, 4))
+    out.write("x")
+    out.write_uint_ascii(qr.image_size(8, 4))
+    out.write(" px)</text>\n")
+
+    out.write("</svg>\n")
+    return out.into_string()
+}
+
+fn main() {
+    let out_dir = "site/images"
+    let url = "https://valk-lang.dev"
+
+    // 1. Basic square SVG (https://valk-lang.dev)
+    let qr_basic = qrcode.encode(url, qrcode.ErrorCorrection.medium) ! panic(E.message)
+    let basic_opts = qrcode.SvgOptions {
+        module_size: 8,
+        quiet_zone: 4,
+        dark: "#000000",
+        light: "#ffffff",
+        shape: qrcode.SvgShape.square
+    }
+    let svg_basic = qr_basic.to_svg(basic_opts)
+    fs.write(out_dir + "/qr-basic.svg", svg_basic) ! panic("Cannot write qr-basic.svg")
+
+    // 2. Styled rounded SVG (Tokyo Night / Indigo palette)
+    let styled_opts = qrcode.SvgOptions {
+        module_size: 8,
+        quiet_zone: 4,
+        dark: "#3b5bdb",
+        light: "#f1f5ff",
+        shape: qrcode.SvgShape.rounded,
+        corner_radius: 0.35
+    }
+    let svg_styled = qr_basic.to_svg(styled_opts)
+    fs.write(out_dir + "/qr-styled.svg", svg_styled) ! panic("Cannot write qr-styled.svg")
+
+    // 3. Dot-matrix SVG (Teal palette)
+    let dot_opts = qrcode.SvgOptions {
+        module_size: 8,
+        quiet_zone: 4,
+        dark: "#0f766e",
+        light: "#f0fdfa",
+        shape: qrcode.SvgShape.dot
+    }
+    qr_basic.write_svg_file(out_dir + "/qr-dots.svg", dot_opts) ! panic(E.message)
+
+    // 4. 1-bit grayscale PNG
+    qr_basic.write_png_file(out_dir + "/qr-png-basic.png", qrcode.PngOptions {
+        scale: 8,
+        quiet_zone: 4
+    }) ! panic(E.message)
+
+    // 5. 1-bit indexed custom-color PNG
+    qr_basic.write_png_file(out_dir + "/qr-png-indigo.png", qrcode.PngOptions {
+        scale: 8,
+        quiet_zone: 4,
+        dark: qrcode.Color.rgb(49, 46, 129),
+        light: qrcode.Color.rgb(238, 242, 255)
+    }) ! panic(E.message)
+
+    // 6. Wi-Fi payload QR (rounded slate) + dot variant for showcase
+    let wifi_data = qrcode.wifi_payload("ValkStudio", "pure-valk-012", qrcode.WifiEncryption.wpa)
+    let qr_wifi = qrcode.encode(wifi_data, qrcode.ErrorCorrection.medium) ! panic(E.message)
+    qr_wifi.write_svg_file(out_dir + "/qr-wifi.svg", qrcode.SvgOptions {
+        module_size: 8,
+        quiet_zone: 4,
+        dark: "#1e293b",
+        light: "#ffffff",
+        shape: qrcode.SvgShape.rounded,
+        corner_radius: 0.35
+    }) ! panic(E.message)
+    let svg_wifi_dots = qr_wifi.to_svg(qrcode.SvgOptions {
+        module_size: 8,
+        quiet_zone: 4,
+        dark: "#0f766e",
+        light: "#f0fdfa",
+        shape: qrcode.SvgShape.dot
+    })
+
+    // 7. vCard 3.0 contact card QR
+    let vcard_data = qrcode.vcard_payload(qrcode.VCard {
+        first_name: "Ada",
+        last_name: "Lovelace",
+        organization: "Valk Labs",
+        title: "Compiler Engineer",
+        email: "ada@valk-lang.dev",
+        url: "https://valk-lang.dev"
+    })
+    let qr_vcard = qrcode.encode(vcard_data, qrcode.ErrorCorrection.medium) ! panic(E.message)
+    qr_vcard.write_svg_file(out_dir + "/qr-vcard.svg", qrcode.SvgOptions {
+        module_size: 6,
+        quiet_zone: 4,
+        dark: "#0f172a",
+        light: "#ffffff",
+        shape: qrcode.SvgShape.square
+    }) ! panic(E.message)
+
+    // 8. TOTP authenticator QR (otpauth://totp/...)
+    let totp_data = qrcode.totp_payload("JBSWY3DPEHPK3PXP", "dev@valk-lang.dev", "Valk Cloud", qrcode.OtpAlgorithm.sha1, 6, 30)
+    let qr_totp = qrcode.encode(totp_data, qrcode.ErrorCorrection.medium) ! panic(E.message)
+    qr_totp.write_svg_file(out_dir + "/qr-totp.svg", qrcode.SvgOptions {
+        module_size: 6,
+        quiet_zone: 4,
+        dark: "#1d4ed8",
+        light: "#eff6ff",
+        shape: qrcode.SvgShape.rounded,
+        corner_radius: 0.3
+    }) ! panic(E.message)
+
+    // 9. High error-correction (H, ~30% recovery) dense QR
+    let ecc_data = "https://github.com/0xlorenz/valk-qrcode — Pure-Valk ISO/IEC 18004 QR Code Generator (ECC Level H, ~30% recovery)"
+    let qr_ecc = qrcode.encode_with_options(ecc_data, qrcode.EncodeOptions {
+        ec: qrcode.ErrorCorrection.high,
+        optimize_segments: true
+    }) ! panic(E.message)
+    qr_ecc.write_svg_file(out_dir + "/qr-ecc-high.svg", qrcode.SvgOptions {
+        module_size: 6,
+        quiet_zone: 4,
+        dark: "#000000",
+        light: "#ffffff",
+        shape: qrcode.SvgShape.square
+    }) ! panic(E.message)
+
+    // 10. Terminal UTF-8 half-block preview SVG
+    let svg_term = render_terminal_svg(qr_basic, url)
+    fs.write(out_dir + "/qr-terminal.svg", svg_term) ! panic("Cannot write qr-terminal.svg")
+
+    // 11. 3-panel hero showcase banner SVG
+    let svg_showcase = render_showcase_svg(qr_basic, svg_basic, qr_basic, svg_styled, qr_wifi, svg_wifi_dots)
+    fs.write(out_dir + "/qr-showcase.svg", svg_showcase) ! panic("Cannot write qr-showcase.svg")
+
+    println("Generated site/images/* successfully:")
+    println("  qr-basic.svg      (v" + qr_basic.version + ", " + qr_basic.size + "x" + qr_basic.size + ", mask " + qr_basic.mask + ")")
+    println("  qr-styled.svg     (v" + qr_basic.version + ", rounded #3b5bdb)")
+    println("  qr-dots.svg       (v" + qr_basic.version + ", dot #0f766e)")
+    println("  qr-png-basic.png  (" + qr_basic.image_size(8, 4) + "x" + qr_basic.image_size(8, 4) + " px, 1-bit gray)")
+    println("  qr-png-indigo.png (" + qr_basic.image_size(8, 4) + "x" + qr_basic.image_size(8, 4) + " px, 1-bit indexed)")
+    println("  qr-wifi.svg       (v" + qr_wifi.version + ", " + qr_wifi.size + "x" + qr_wifi.size + ", WPA)")
+    println("  qr-vcard.svg      (v" + qr_vcard.version + ", " + qr_vcard.size + "x" + qr_vcard.size + ", vCard 3.0)")
+    println("  qr-totp.svg       (v" + qr_totp.version + ", " + qr_totp.size + "x" + qr_totp.size + ", otpauth://)")
+    println("  qr-ecc-high.svg   (v" + qr_ecc.version + ", " + qr_ecc.size + "x" + qr_ecc.size + ", ECC H)")
+    println("  qr-terminal.svg   (UTF-8 half-block preview)")
+    println("  qr-showcase.svg   (3-panel hero showcase)")
+}
