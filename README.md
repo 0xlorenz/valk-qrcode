@@ -16,7 +16,7 @@ vman install github.com/0xlorenz/valk-qrcode
 
 ## Quick start
 
-```rust
+```v
 use qrcode
 
 fn main() {
@@ -65,7 +65,7 @@ For batch generation, streaming servers, and tight frame loops, `valk-qrcode` pr
 | Terminal & ASCII | `qr.to_terminal(opts)`, `qr.to_ascii(...)` | `qr.write_terminal(buf, opts)`, `qr.to_terminal_into(writer, opts)`, `qr.to_ascii_into(writer, ...)` |
 | Raw pixels / RGBA | `qr.to_pixels(scale, qz, ch)`, `qr.to_rgba(...)` | `qr.checked_image_size(...)`, `qr.pixel_buffer_size(...)`, `qr.to_pixels_in(out, ...)`, `qr.to_rgba_in(out, ...)` |
 
-```rust
+```v
 use qrcode
 
 fn render_batch(urls: Array[String]) {
